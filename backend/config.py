@@ -47,3 +47,33 @@ WILDS_API_URL = os.getenv("WILDS_API_URL", "").rstrip("/")
 RISE_SITE_URL = os.getenv("RISE_SITE_URL", "").rstrip("/")
 WORLD_KIRANICO_URL = os.getenv("WORLD_KIRANICO_URL", "https://mhworld.kiranico.com").rstrip("/")
 WILDS_KIRANICO_URL = os.getenv("WILDS_KIRANICO_URL", "https://mhwilds.kiranico.com").rstrip("/")
+
+
+def image_url(local_name, remote_url):
+    """URL de imagen según el modo: local (/images) solo si data/images existe
+    en este servidor; en Render (LOCAL_IMAGES=0) siempre la remota de la BD.
+    Único sitio que decide: si algún módulo monta /images a mano, en Render
+    dará 404 porque data/images no viaja en la imagen Docker."""
+    if USE_LOCAL_IMAGES and local_name:
+        return f"/images/{local_name}"
+    return remote_url
+
+
+# Producción con CPU/RAM muy limitadas (Render free: 512 MB, CPU compartida).
+# MH_LOW_RESOURCE=1 reduce haz/permutaciones/finalistas del optimizador y
+# MH_BUILD_BUDGET_SECONDS pone un deadline blando por build: pasado ese
+# tiempo se devuelve la mejor build encontrada hasta el momento en vez de
+# seguir calculando hasta que la plataforma mate la petición con un 502.
+LOW_RESOURCE = os.getenv("MH_LOW_RESOURCE", "").strip().lower() in ("1", "true", "yes")
+try:
+    BUILD_BUDGET_SECONDS = float(os.getenv("MH_BUILD_BUDGET_SECONDS", "0") or 0)
+except ValueError:
+    BUILD_BUDGET_SECONDS = 0.0
+
+
+# Límite de tasa por IP en endpoints caros (build/cacería), peticiones/minuto.
+# 0 = sin límite (solo para desarrollo local).
+try:
+    RATE_LIMIT_PER_MINUTE = int(os.getenv("MH_RATE_LIMIT_PER_MINUTE", "60"))
+except ValueError:
+    RATE_LIMIT_PER_MINUTE = 60

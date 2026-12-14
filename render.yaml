@@ -11,4 +11,10 @@ services:
       # Sin data/images en la imagen: se usan las URLs remotas de la BD.
       - key: LOCAL_IMAGES
         value: "0"
+      # CPU/RAM del plan free: búsqueda recortada y deadline por build para
+      # responder siempre (mejor build hasta el momento) en vez de 502.
+      - key: MH_LOW_RESOURCE
+        value: "1"
+      - key: MH_BUILD_BUDGET_SECONDS
+        value: "40"
       # PORT lo inyecta Render automáticamente; no hay que definirlo.

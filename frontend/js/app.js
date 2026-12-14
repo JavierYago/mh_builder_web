@@ -1,4 +1,4 @@
-import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=10";
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=11";
 
 // ------------------------------------------------------------------ utilidades
 const $app = document.getElementById("app");
@@ -6,10 +6,25 @@ const cache = new Map();
 
 async function api(path) {
   if (cache.has(path)) return cache.get(path);
-  const p = fetch(path).then(async (r) => {
+  const attempt = async (tries) => {
+    let r;
+    try {
+      r = await fetch(path);
+    } catch (e) {
+      if (tries > 0) { await new Promise((res) => setTimeout(res, 4000)); return attempt(tries - 1); }
+      throw e;
+    }
+    // 502/503: el servidor gratuito despertando o saturado calculando otra
+    // build. Reintentar con espera en vez de enseñar un error seco: la
+    // segunda vez la build suele estar ya en la caché del servidor.
+    if ((r.status === 502 || r.status === 503) && tries > 0) {
+      await new Promise((res) => setTimeout(res, 5000));
+      return attempt(tries - 1);
+    }
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Error ${r.status}`);
     return r.json();
-  });
+  };
+  const p = attempt(2);
   cache.set(path, p);
   p.catch(() => cache.delete(path));
   return p;
@@ -131,6 +146,17 @@ const setHunted = (game, list) => store.set(huntedKey(game), list);
 const huntedParam = (game) => {
   const ids = getHunted(game).map((m) => m.id);
   return ids.length ? `hunted=${ids.join(",")}` : "";
+};
+// «Aún no lo he cazado» se deriva de «Mi progreso», no es un interruptor
+// aparte: si Barioth Cynodon está marcado cazado (60 de 71), el checkbox de
+// su cacería viene desmarcado y su equipo está permitido. Antes el checkbox
+// vivía en su propia clave con defecto «marcado» y el perfil no se aplicaba.
+const isHunted = (game, id) => getHunted(game).some((m) => m.id === id);
+const isFirstHunt = (m) => !isHunted(m.game_id, m.id);
+const setHuntedMonster = (m, hunted) => {
+  let list = getHunted(m.game_id).filter((x) => x.id !== m.id);
+  if (hunted) list.push({ id: m.id, name: m.name, name_es: m.name_es, icon: m.icon });
+  setHunted(m.game_id, list);
 };
 
 // «Mis adornos»: inventario real del jugador por juego, con cantidades.
@@ -789,7 +815,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
         <div class="box"><span>${esc(rankLbl)}</span><input id="myrank" type="number" min="1" max="999" inputmode="numeric" placeholder="—" value="${myRank ?? ""}"></div>
         <small>Vacío = mejor equipo del rango</small></div>
       <label class="rank-field inline" title="La build no usará equipo que requiera materiales de este monstruo">
-        <input type="checkbox" id="firsthunt" ${store.get(`first:${m.id}`, true) ? "checked" : ""}>
+        <input type="checkbox" id="firsthunt" ${isFirstHunt(m) ? "checked" : ""}>
         <span>Aún no lo he cazado</span><small>Sin equipo de este monstruo</small></label>
     </div>
     ${m.notes?.length ? `<div class="notice mine variant-note">★ ${m.notes.map(esc).join(" ")}</div>` : ""}
@@ -817,7 +843,8 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
   });
   document.getElementById("myrank").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.dispatchEvent(new Event("change")); });
   document.getElementById("firsthunt").addEventListener("change", (e) => {
-    store.set(`first:${m.id}`, e.target.checked);
+    // Sincroniza con «Mi progreso»: desmarcar = ya lo has cazado.
+    setHuntedMonster(m, !e.target.checked);
     viewMonster(gameId, monsterId, rank, weapon);
   });
   if (!weapon) return;
@@ -879,7 +906,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     if (!wsState.list) {
       try {
         const qs = [missingParam(m.game_id), huntedParam(m.game_id)].filter(Boolean).join("&");
-        const first = store.get(`first:${m.id}`, true) ? "&first=1" : "&first=0";
+        const first = isFirstHunt(m) ? "&first=1" : "&first=0";
         wsState.list = await api(`/api/hunt/${m.id}/weapons?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}`);
       } catch (err) {
         results.innerHTML = `<div class="phase-note">No se pudo cargar el buscador: ${esc(err.message)}</div>`;
@@ -904,7 +931,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     if (!equipCatalog) {
       try {
         const qs = [missingParam(m.game_id), huntedParam(m.game_id)].filter(Boolean).join("&");
-        const first = store.get(`first:${m.id}`, true) ? "&first=1" : "&first=0";
+        const first = isFirstHunt(m) ? "&first=1" : "&first=0";
         equipCatalog = await api(`/api/hunt/${m.id}/equipment?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}`);
       } catch (err) {
         box.innerHTML = `<div class="missing-panel tex-leather frame-bronze"><div>
@@ -1052,7 +1079,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
         const resp = await fetch(`/api/hunt/${m.id}/compare`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            rank, weapon, hr: myRank, first: store.get(`first:${m.id}`, true) ? 1 : 0,
+            rank, weapon, hr: myRank, first: isFirstHunt(m) ? 1 : 0,
             missing: qs.get("missing") || "", hunted: qs.get("hunted") || "",
             owned_decos: qs.get("owned_decos") || "",
             pinned_weapon_id: pinnedWeaponId, current: equip,
@@ -1123,7 +1150,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
   const loadBuild = async () => {
   try {
     const qs = [missingParam(m.game_id), huntedParam(m.game_id), ownedDecosParam(m.game_id)].filter(Boolean).join("&");
-    const first = store.get(`first:${m.id}`, true) ? "&first=1" : "&first=0";
+    const first = isFirstHunt(m) ? "&first=1" : "&first=0";
     const pinned = pinnedWeaponId ? `&weapon_id=${pinnedWeaponId}` : "";
     const b = await api(`/api/hunt/${m.id}?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}${pinned}`);
     const t = b.tier || {};

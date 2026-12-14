@@ -77,3 +77,32 @@ pública tenga los datos nuevos.
   reinicio. Nada de lo que haga un visitante se guarda en el servidor;
   «Mi progreso», «Mis adornos» y «Mi equipo actual» viven en el navegador
   de cada uno.
+
+## Seguridad
+
+Render ya cubre: HTTPS con certificado automático, aislamiento del
+contenedor y que el disco sea efímero. No cubre: que alguien sature tu
+optimizador a peticiones, ni cabeceras de seguridad de tu app.
+
+Lo que hace la app (sin cuentas ni datos en servidor):
+
+- Cabeceras: CSP estricta (`default-src 'self'`, sin scripts externos),
+  `X-Content-Type-Options: nosniff`, `frame-ancestors 'none'` +
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy` sin cámara/micrófono/ubicación/pagos y HSTS en HTTPS.
+- Límite de tasa por IP en los endpoints caros (`/api/hunt`, `/api/builds`):
+  60 peticiones/minuto por defecto (`MH_RATE_LIMIT_PER_MINUTE`), respuesta
+  429 con `Retry-After`. El frontend reintenta ante 502/503.
+- Topes de tamaño: query ≤ 16 KB, cuerpo POST ≤ 32 KB, listas
+  `hunted`/`missing` ≤ 120 ids, `owned_decos` ≤ 400 adornos.
+- Validación de ids/rangos y errores genéricos: nunca se exponen rutas,
+  trazas ni el eco de la entrada. Consultas SQL parametrizadas; la BD se
+  abre de solo lectura. `/thumb` solo acepta URLs de la lista blanca.
+- Modo bajo recurso (`MH_LOW_RESOURCE=1` + deadline
+  `MH_BUILD_BUDGET_SECONDS=40`): en el plan free la búsqueda se recorta y
+  pasado el presupuesto se devuelve la mejor build hasta el momento en vez
+  de morir con 502.
+
+Lo que sigue sin cubrir un plan free: un DDoS volumétrico de verdad (eso lo
+absorbe la plataforma, no la app) y que la primera visita tras dormir
+tarde ~1 minuto. No subas nunca tu `.env` al repo: está en `.gitignore`.

@@ -9,5 +9,3 @@ __pycache__/
 # de solo lectura desde dentro de la imagen Docker (ver DESPLIEGUE.md).
 data/*
 !data/mh_builder.sqlite3
-
-.claude/.claude/

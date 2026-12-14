@@ -3,12 +3,18 @@
 Arranque:  python -m backend.app      (lee host/puerto del .env)
 """
 import json
+import logging
 import threading
+import time
+from collections import defaultdict, deque
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+log = logging.getLogger("mh_builder")
 
 from . import config, db, hunt, meta, thumbs
 from .monster_threats import THREAT_ES, threats_for
@@ -22,16 +28,79 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' 
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'")
 
 
+# Endpoints caros (optimizador): límite de tasa por IP. Sin cuentas ni
+# estado en servidor, esto es lo que evita que un script sature la CPU del
+# plan free y deje la web en 502 para todos. Ventana deslizante en memoria.
+_EXPENSIVE = ("/api/hunt", "/api/builds")
+_hits: dict[str, deque] = defaultdict(deque)
+_hits_lock = threading.Lock()
+_MAX_BODY = 32 * 1024        # el JSON de «Mi equipo actual» cabe de sobra
+_MAX_QUERY = 16 * 1024       # owned_decos grande incluido
+
+
+def _client_ip(request: Request) -> str:
+    # Detrás del proxy de Render la IP real viene en X-Forwarded-For.
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "?"
+
+
+def _rate_limited(ip: str) -> bool:
+    limit = config.RATE_LIMIT_PER_MINUTE
+    if limit <= 0:
+        return False
+    now = time.monotonic()
+    with _hits_lock:
+        q = _hits[ip]
+        while q and q[0] < now - 60:
+            q.popleft()
+        if len(q) >= limit:
+            return True
+        q.append(now)
+        if len(_hits) > 10000:  # no crecer sin bound con IPs inventadas
+            for k in [k for k, v in _hits.items() if not v][:1000]:
+                del _hits[k]
+        return False
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    resp = await call_next(request)
+    if len(request.url.query) > _MAX_QUERY:
+        resp = JSONResponse({"detail": "Parámetros demasiado largos"}, status_code=414)
+    elif request.method == "POST" and int(request.headers.get("content-length") or 0) > _MAX_BODY:
+        resp = JSONResponse({"detail": "Cuerpo demasiado grande"}, status_code=413)
+    elif request.url.path.startswith(_EXPENSIVE) and _rate_limited(_client_ip(request)):
+        resp = JSONResponse(
+            {"detail": "Demasiadas peticiones seguidas; espera un minuto y reintenta"},
+            status_code=429, headers={"Retry-After": "60"})
+    else:
+        resp = await call_next(request)
     resp.headers["Content-Security-Policy"] = CSP
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    if request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https":
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     if request.url.path.startswith(("/api/", "/static/")) or request.url.path == "/":
         resp.headers["Cache-Control"] = "no-cache"
     return resp
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(_request: Request, _exc: RequestValidationError):
+    # Sin eco de la entrada del usuario en el error.
+    return JSONResponse({"detail": "Parámetros no válidos"}, status_code=422)
+
+
+@app.exception_handler(Exception)
+async def _internal_error(_request: Request, exc: Exception):
+    # Detalle solo en el log del servidor; al visitante, nada interno.
+    log.exception("error interno", exc_info=exc)
+    return JSONResponse({"detail": "Error interno; reintenta en un momento"}, status_code=500)
 
 
 _local = threading.local()
@@ -52,9 +121,7 @@ def rows(sql, *args):
 
 def image(r: dict, key="image_url"):
     # Sin data/images (p. ej. Render) se usa la URL remota de la BD.
-    if config.USE_LOCAL_IMAGES and r.get("image_local"):
-        return f"/images/{r['image_local']}"
-    return r.get(key)
+    return config.image_url(r.get("image_local"), r.get(key))
 
 
 def _expansion(exp_id: str) -> dict:
@@ -111,6 +178,8 @@ def _missing(param: str) -> frozenset:
         ids = frozenset(int(x) for x in param.split(",") if x.strip())
     except ValueError:
         raise HTTPException(400, "Lista de monstruos no válida")
+    if any(not 1 <= i <= 100000 for i in ids):
+        raise HTTPException(400, "Lista de monstruos no válida")
     if len(ids) > 120:
         raise HTTPException(400, "Demasiados monstruos")
     return ids
@@ -133,9 +202,42 @@ def _owned_decos(param: str) -> dict | None:
             out[int(deco_id)] = int(count) if count else 1
     except ValueError:
         raise HTTPException(400, "Lista de adornos no válida (formato id:cantidad)")
-    if len(out) > 400 or any(not 0 < c <= 99 for c in out.values()):
+    if len(out) > 400 or any(not 1 <= i <= 1000000 for i in out) or any(not 0 < c <= 99 for c in out.values()):
         raise HTTPException(400, "Lista de adornos no válida")
     return out
+
+
+_remote_by_local = None
+
+
+def _remote_images() -> dict:
+    """Mapa nombre local -> URL remota, para las builds precalculadas en la BD:
+    su JSON guardó rutas /images/... y en Render (sin data/images) darían 404."""
+    global _remote_by_local
+    if _remote_by_local is None:
+        _remote_by_local = {}
+        for sql in ("SELECT image_local AS k, image_url AS v FROM weapons WHERE image_local IS NOT NULL",
+                    "SELECT image_local AS k, image_url AS v FROM armor_pieces WHERE image_local IS NOT NULL",
+                    "SELECT icon_local AS k, icon_url AS v FROM monsters WHERE icon_local IS NOT NULL"):
+            for r in rows(sql):
+                _remote_by_local.setdefault(r["k"], r["v"])
+    return _remote_by_local
+
+
+def _fix_images(obj):
+    """Sustituye rutas /images/... por su URL remota si este servidor no tiene
+    data/images. Sin correspondencia conocida, None (el frontend omite la imagen)."""
+    if config.USE_LOCAL_IMAGES:
+        return obj
+    if isinstance(obj, str):
+        if obj.startswith("/images/"):
+            return _remote_images().get(obj[len("/images/"):])
+        return obj
+    if isinstance(obj, dict):
+        return {k: _fix_images(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_fix_images(v) for v in obj]
+    return obj
 
 
 @app.get("/api/builds/{expansion_id}/{weapon_type}")
@@ -152,7 +254,7 @@ def builds(expansion_id: str, weapon_type: str, missing: str = Query("", max_len
         by_sort = _hunt.tier_builds(expansion_id, weapon_type, miss, owned, hunted_ids)
         data = {t["id"]: by_sort[t["sort"]] for t in tiers if t["sort"] in by_sort}
     else:
-        data = {r["tier_id"]: json.loads(r["data"]) for r in rows(
+        data = {r["tier_id"]: _fix_images(json.loads(r["data"])) for r in rows(
             "SELECT tier_id, data FROM builds WHERE expansion_id=? AND weapon_type_id=?", expansion_id, weapon_type)}
     out, prev_sig = [], None
     for t in tiers:
@@ -271,7 +373,7 @@ RANKS = ("low", "high", "master")
 def _monster_row(m: dict, weak: dict) -> dict:
     return dict(id=m["id"], game_id=m["game_id"], name=m["name"], name_es=m["name_es"], species=m["species"],
                 ranks=hunt.monster_ranks(m), threats=threats_for(m["name"], json.loads(m["threats"])), threats_source=m["threats_source"],
-                icon=f"/images/{m['icon_local']}" if config.USE_LOCAL_IMAGES and m.get("icon_local") else m.get("icon_url"),
+                icon=config.image_url(m.get("icon_local"), m.get("icon_url")),
                 weaknesses=weak.get(m["id"], {}), variant_of=m.get("variant_of"), variant_label=m.get("variant_label"),
                 notes=json.loads(m.get("notes") or "[]"))
 
@@ -287,7 +389,7 @@ def monsters(game: str = Query(..., max_length=20)):
 
 
 @app.get("/api/monsters/{monster_id}")
-def monster(monster_id: int):
+def monster(monster_id: int = Path(..., ge=1, le=100000)):
     found = rows("SELECT * FROM monsters WHERE id=?", monster_id)
     if not found:
         raise HTTPException(404, "Monstruo desconocido")
@@ -305,11 +407,11 @@ def monster(monster_id: int):
 
 
 @app.get("/api/hunt/{monster_id}")
-def hunt_build(monster_id: int, rank: str = Query(..., max_length=10), weapon: str = Query(..., max_length=40),
+def hunt_build(monster_id: int = Path(..., ge=1, le=100000), rank: str = Query(..., max_length=10), weapon: str = Query(..., max_length=40),
                hr: int | None = Query(None, ge=1, le=999), missing: str = Query("", max_length=600),
                first: int = Query(1, ge=0, le=1), owned_decos: str = Query("", max_length=12000),
                hunted: str = Query("", max_length=600),
-               weapon_id: int | None = Query(None, ge=1)):
+               weapon_id: int | None = Query(None, ge=1, le=1000000)):
     if rank not in RANKS:
         raise HTTPException(400, "Rango no válido")
     if not rows("SELECT 1 FROM weapon_types WHERE id=?", weapon):
@@ -327,7 +429,7 @@ def hunt_build(monster_id: int, rank: str = Query(..., max_length=10), weapon: s
 
 
 @app.get("/api/hunt/{monster_id}/weapons")
-def hunt_weapons(monster_id: int, rank: str = Query(..., max_length=10),
+def hunt_weapons(monster_id: int = Path(..., ge=1, le=100000), rank: str = Query(..., max_length=10),
                  weapon: str = Query(..., max_length=40),
                  hr: int | None = Query(None, ge=1, le=999),
                  missing: str = Query("", max_length=600),
@@ -348,7 +450,7 @@ def hunt_weapons(monster_id: int, rank: str = Query(..., max_length=10),
 
 
 @app.get("/api/hunt/{monster_id}/equipment")
-def hunt_equipment(monster_id: int, rank: str = Query(..., max_length=10),
+def hunt_equipment(monster_id: int = Path(..., ge=1, le=100000), rank: str = Query(..., max_length=10),
                    weapon: str = Query(..., max_length=40),
                    hr: int | None = Query(None, ge=1, le=999),
                    missing: str = Query("", max_length=600),
@@ -368,7 +470,7 @@ def hunt_equipment(monster_id: int, rank: str = Query(..., max_length=10),
 
 
 @app.post("/api/hunt/{monster_id}/compare")
-async def hunt_compare(monster_id: int, request: Request):
+async def hunt_compare(request: Request, monster_id: int = Path(..., ge=1, le=100000)):
     """Compara «Mi equipo actual» contra la build recomendada.
 
     Cuerpo JSON: {rank, weapon, hr, missing, hunted, first, owned_decos,
@@ -388,8 +490,22 @@ async def hunt_compare(monster_id: int, request: Request):
     if hr is not None and not (isinstance(hr, int) and 1 <= hr <= 999):
         raise HTTPException(400, "Rango del jugador no válido")
     current = body.get("current") or {}
-    if not isinstance(current, dict) or not isinstance(current.get("weapon_id"), int):
+    if not isinstance(current, dict) or not isinstance(current.get("weapon_id"), int) \
+            or not 1 <= current["weapon_id"] <= 1000000:
         raise HTTPException(400, "Indica al menos el arma de tu equipo actual")
+    # Topes anti-abuso en las listas del equipo (huecos reales: <=4 por pieza).
+    def _id_list(v):
+        return isinstance(v, list) and len(v) <= 8 and all(
+            x is None or (isinstance(x, int) and 1 <= x <= 1000000) for x in v)
+    armor_in = current.get("armor") or {}
+    if not isinstance(armor_in, dict) or len(armor_in) > 5 or not _id_list(current.get("weapon_decos") or []) \
+            or not _id_list(current.get("charm_decos") or []) or any(
+                not isinstance(e, dict) or not _id_list(e.get("decos") or [])
+                for e in armor_in.values()):
+        raise HTTPException(400, "Equipo actual no válido")
+    for field, cap in (("missing", 600), ("hunted", 600), ("owned_decos", 12000)):
+        if len(str(body.get(field) or "")) > cap:
+            raise HTTPException(400, "Parámetros demasiado largos")
     out = _hunt.compare_current(
         monster_id, rank, weapon, current, hr,
         _missing(str(body.get("missing") or "")),

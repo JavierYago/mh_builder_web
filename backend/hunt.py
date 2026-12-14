@@ -14,7 +14,7 @@ import unicodedata
 from collections import Counter, OrderedDict
 from statistics import mean
 
-from . import catalog, meta, optimizer
+from . import catalog, config, meta, optimizer
 from .monster_threats import THREAT_ES, threats_for
 
 ELEMENTS = optimizer.ELEMENTAL
@@ -992,12 +992,35 @@ class HuntService:
         self._conn_factory = conn_factory
         self._data: dict[str, optimizer.GameData] = {}
         self._cache: OrderedDict = OrderedDict()
+        self._inflight: dict = {}
         self._lock = threading.Lock()
 
     def _game_data(self, conn, game):
         if game not in self._data:
-            self._data[game] = optimizer.GameData(conn, game)
+            with self._lock:
+                if game not in self._data:
+                    self._data[game] = optimizer.GameData(conn, game)
         return self._data[game]
+
+    def _key_lock(self, key):
+        """Lock por clave de caché: dos peticiones iguales calculan una vez;
+        peticiones distintas no se bloquean entre sí (antes el lock global
+        retenía todo el cálculo y en Render free eso era cola + 502)."""
+        with self._lock:
+            return self._inflight.setdefault(key, threading.Lock())
+
+    def _cache_get(self, key):
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+            return hit
+
+    def _cache_put(self, key, value):
+        with self._lock:
+            self._cache[key] = value
+            if len(self._cache) > 400:
+                self._cache.popitem(last=False)
 
     def blocked_info(self, game: str, missing: frozenset) -> list[dict]:
         """Monstruos bloqueados en cadena por los que el jugador no ha cazado (sin contar esos)."""
@@ -1007,7 +1030,7 @@ class HuntService:
         for mid in sorted(locked, key=lambda i: data.monsters[i]["name"]):
             m = data.monsters[mid]
             out.append(dict(id=mid, name=m["name"], name_es=m["name_es"], unlock=m.get("unlock_note"),
-                            icon=f"/images/{m['icon_local']}" if m.get("icon_local") else m.get("icon_url")))
+                            icon=config.image_url(m.get("icon_local"), m.get("icon_url"))))
         return out
 
     def weapon_search(self, monster_id: int, rank: str, weapon_type: str,
@@ -1020,6 +1043,9 @@ class HuntService:
         con tu progreso, y la lista va ordenada por daño estimado contra el
         monstruo objetivo. Las que exigen un monstruo no cazado se marcan con
         aviso, pero se pueden fijar igual (la build lo deja claro)."""
+        # «Mi progreso» manda: si el objetivo está marcado cazado, no es
+        # primera cacería aunque el cliente mande first=1 (checkbox antiguo).
+        first_hunt = first_hunt and monster_id not in hunted
         conn = self._conn_factory()
         m = load_monster(conn, monster_id)
         if not m or rank not in m["ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
@@ -1053,8 +1079,7 @@ class HuntService:
                     el == "dragon" and bool(w["element_value"]) and not w["element_hidden"]),
                 elderseal_level=w.get("elderseal"),
                 slots=w["slots"], sharpness=w["sharpness"], sharp_color=color,
-                image=(f"/images/{w['image_local']}" if w.get("image_local")
-                       else w.get("image_url")),
+                image=config.image_url(w.get("image_local"), w.get("image_url")),
                 power=round(power, 1), sources=sources,
                 craftable=not blockers, blockers=blockers,
                 search_text=_norm(" ".join(
@@ -1069,6 +1094,7 @@ class HuntService:
     def _stage(self, monster_id, rank, player_rank, missing, first_hunt, hunted):
         """(monstruo, datos, escalón, expansiones, exclusiones, bloqueados, objetivo, plan)
         compartido por buscador, catálogo de equipo y comparación."""
+        first_hunt = first_hunt and monster_id not in hunted
         conn = self._conn_factory()
         m = load_monster(conn, monster_id)
         if not m or rank not in m["ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
@@ -1107,8 +1133,7 @@ class HuntService:
                 set_name=p.get("set_name"), set_name_es=p.get("set_name_es"),
                 skills=[dict(name=n, name_es=data.skill_es(n), level=l)
                         for n, l in p["skills"].items()],
-                image=(f"/images/{p['image_local']}" if p.get("image_local")
-                       else p.get("image_url")),
+                image=config.image_url(p.get("image_local"), p.get("image_url")),
                 sources=sources, craftable=not blockers, blockers=blockers,
                 search_text=_norm(" ".join(
                     [p["name"] or "", p["name_es"] or "", p.get("set_name") or "",
@@ -1362,12 +1387,12 @@ class HuntService:
                     owned_decos: dict | None = None, hunted: frozenset = frozenset()) -> dict[int, dict]:
         """Builds de todos los escalones de una expansión sin el equipo de los monstruos no cazados.
         -> {sort del escalón: build}"""
-        key = ("tiers", expansion_id, weapon_type, missing, hunted,
+        key = ("tiers", expansion_id, weapon_type, missing - hunted, hunted,
                tuple(sorted(owned_decos.items())) if owned_decos is not None else None)
-        with self._lock:
-            if key in self._cache:
-                self._cache.move_to_end(key)
-                return self._cache[key]
+        with self._key_lock(key):
+            hit = self._cache_get(key)
+            if hit is not None:
+                return hit
             exp = next(e for e in catalog.EXPANSIONS if e["id"] == expansion_id)
             game = exp["game_id"]
             data = self._game_data(self._conn_factory(), game)
@@ -1387,9 +1412,7 @@ class HuntService:
                                          owned_decos=owned_decos)
                 if res:
                     out[idx] = optimizer.serialize(data, res)
-            self._cache[key] = out
-            if len(self._cache) > 400:
-                self._cache.popitem(last=False)
+            self._cache_put(key, out)
             return out
 
     def build(self, monster_id: int, rank: str, weapon_type: str, player_rank: int | None = None,
@@ -1402,19 +1425,30 @@ class HuntService:
         jugador SÍ ha cazado («Mi progreso»); desbloquean su equipo frente al supuesto
         por defecto de no cazados. weapon_id: arma fijada por el jugador al pinchar
         una alternativa; la build se recalcula entera alrededor de ella."""
+        # «Mi progreso» manda sobre el checkbox: cazado = no es primera cacería.
+        first_hunt = first_hunt and monster_id not in hunted
         game = None
         conn = self._conn_factory()
         row = conn.execute("SELECT game_id FROM monsters WHERE id=?", (monster_id,)).fetchone()
         if row and rank in RANK_EXPANSION.get(row[0], {}):
             game = row[0]
         tier_idx = rank_tier(game, rank, player_rank)[3]["tier_index"] if game else None
-        key = (monster_id, rank, weapon_type, tier_idx, player_rank, missing, first_hunt, hunted,
-               weapon_id,
+        # Clave de caché normalizada: del perfil solo importa qué especiales
+        # por defecto están cazados y si el objetivo lo está. Marcar 60 de 71
+        # monstruos no debe invalidar la caché ni multiplicar cálculos: dos
+        # perfiles que coinciden en lo relevante comparten build cacheada.
+        relevant_hunted = hunted
+        if game:
+            data0 = self._game_data(conn, game)
+            defaults = default_not_hunted(data0, game, rank, player_rank)
+            relevant_hunted = hunted & (defaults | {monster_id})
+        key = (monster_id, rank, weapon_type, tier_idx, player_rank, missing - hunted,
+               first_hunt, relevant_hunted, weapon_id,
                tuple(sorted(owned_decos.items())) if owned_decos is not None else None)
-        with self._lock:
-            if key in self._cache:
-                self._cache.move_to_end(key)
-                return self._cache[key]
+        with self._key_lock(key):
+            hit = self._cache_get(key)
+            if hit is not None:
+                return hit
             m = load_monster(conn, monster_id)
             if not m or rank not in m["ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
                 return None
@@ -1551,11 +1585,8 @@ class HuntService:
             build["assumed_not_hunted"] = [
                 dict(id=i, name=data.monsters[i]["name"],
                      name_es=data.monsters[i]["name_es"],
-                     icon=(f"/images/{data.monsters[i]['icon_local']}"
-                           if data.monsters[i].get("icon_local")
-                           else data.monsters[i].get("icon_url")))
+                     icon=config.image_url(data.monsters[i].get("icon_local"),
+                                          data.monsters[i].get("icon_url")))
                 for i in sorted(assumed)]
-            self._cache[key] = build
-            if len(self._cache) > 400:
-                self._cache.popitem(last=False)
+            self._cache_put(key, build)
             return build

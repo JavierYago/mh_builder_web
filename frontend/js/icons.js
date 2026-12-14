@@ -10,15 +10,17 @@ export const classIcon = (type) => {
 };
 
 // Monstruo emblemático de cada juego / expansión (portada, misiones y cabeceras).
+// Iconos descargados a frontend/img/monsters: si apuntaran a /images (data/images)
+// darían 404 en Render, donde esa carpeta no viaja.
 export const MONSTERS = {
-  "world": { name: "Nergigante", img: "/images/6df4e316407231e5b1dc3c41.png" },
-  "world-base": { name: "Nergigante", img: "/images/6df4e316407231e5b1dc3c41.png" },
-  "world-iceborne": { name: "Velkhana", img: "/images/c9388faeefeeb0fab130b993.png" },
-  "rise": { name: "Magnamalo", img: "/images/af7fd414fb94f2882ae8450e.png" },
-  "rise-base": { name: "Magnamalo", img: "/images/af7fd414fb94f2882ae8450e.png" },
-  "rise-sunbreak": { name: "Malzeno", img: "/images/7014cfaa84262fb0622c493d.png" },
-  "wilds": { name: "Arkveld", img: "/images/abab26a0251180d3daa66708.webp" },
-  "wilds-base": { name: "Arkveld", img: "/images/abab26a0251180d3daa66708.webp" },
+  "world": { name: "Nergigante", img: "/static/img/monsters/nergigante.png" },
+  "world-base": { name: "Nergigante", img: "/static/img/monsters/nergigante.png" },
+  "world-iceborne": { name: "Velkhana", img: "/static/img/monsters/velkhana.png" },
+  "rise": { name: "Magnamalo", img: "/static/img/monsters/magnamalo.png" },
+  "rise-base": { name: "Magnamalo", img: "/static/img/monsters/magnamalo.png" },
+  "rise-sunbreak": { name: "Malzeno", img: "/static/img/monsters/malzeno.png" },
+  "wilds": { name: "Arkveld", img: "/static/img/monsters/arkveld.webp" },
+  "wilds-base": { name: "Arkveld", img: "/static/img/monsters/arkveld.webp" },
   "outlanders": { name: "Ruger Aidal", img: null },
   "outlanders-base": { name: "Ruger Aidal", img: null },
 };

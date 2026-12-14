@@ -664,3 +664,58 @@ Cigua maestra IV, antes que forjar Bergel Vetra o piezas α+.
   (`uvicorn backend.app:app --host 0.0.0.0 --port $PORT`) y construcción de
   la imagen Docker; en esta sesión una comprobación de seguridad impidió
   ejecutar el contenido del proyecto y actualizar `parche_safi.zip`.
+
+## Corrección posterior 7: producción en Render (imágenes, perfil, rendimiento, seguridad)
+
+Javier desplegó en https://mh-builder-web.onrender.com y reportó: iconos
+emblemáticos 404, aviso CSP de jsdelivr/antd, build lentísima con 502
+(Barioth Cynodon RM 45), «Aún no lo he cazado» siempre marcado pese a
+tener 60 de 71 en «Mi progreso», y petición de proteger la web pública.
+
+- **Imágenes**: los iconos emblemáticos apuntaban a `/images/...`
+  (data/images no viaja a Render). Descargados a `frontend/img/monsters/`
+  (Nergigante, Velkhana, Magnamalo, Malzeno, Arkveld; ~400 KB) y
+  `icons.js` apunta a `/static/img/monsters/...`. Además `hunt.py` y
+  `optimizer.py` montaban `/images/...` sin mirar `LOCAL_IMAGES`: ahora
+  todo pasa por `config.image_url()` (único sitio que decide local/remoto)
+  y las builds precalculadas de la BD, cuyo JSON guardó rutas locales, se
+  reescriben a URL remota al servirlas sin imágenes locales. Verificado en
+  local con `LOCAL_IMAGES=0`: portada, monstruos (3 juegos), builds por
+  etapa, arsenal, armería, cacería, buscador y catálogo sin ninguna ruta
+  `/images/`. En la URL desplegada (antes del push) `/api/builds/...`
+  devolvía 45 rutas locales distintas: esos eran los 404 de armaduras.
+- **CSP/jsdelivr**: el frontend no carga nada de jsdelivr ni antd (grep en
+  código y en el HTML desplegado); el aviso venía de una extensión del
+  navegador de Javier. La CSP ya era estricta y se mantiene.
+- **Perfil**: el checkbox «Aún no lo he cazado» vivía en su propia clave
+  con defecto marcado, desincronizado de «Mi progreso». Ahora se deriva
+  del perfil (`isFirstHunt`), marcar/desmarcar sincroniza el perfil, y el
+  backend ignora `first=1` si el objetivo está en `hunted`. La clave de
+  caché se normaliza a lo relevante del perfil (especiales por defecto +
+  objetivo): marcar 60 de 71 no invalida la caché.
+- **Rendimiento**: Barioth Cynodon RM 45 espadas dobles tardaba 19,8 s en
+  local a 1 CPU y **156 s en Render** (medido, HTTP 200; el 502 de Javier
+  fue el timeout de la plataforma). Perfilado: 5 armas candidatas ×
+  optimización completa, 879 rellenos de adornos, 665.833 llamadas a
+  `Scorer.value`. Correcciones: modo bajo recurso
+  (`MH_LOW_RESOURCE=1` en render.yaml: haz 140→64, candidatas/hueco
+  22→14, finalistas de semilla 128→48, armas candidatas 5→3), deadline
+  blando por build (`MH_BUILD_BUDGET_SECONDS=40`: devuelve la mejor hasta
+  el momento), micro-optimizaciones del scorer (pérdida de filo y tabla
+  de afinidad precalculadas, relleno sin Counter por candidato), lock por
+  clave de caché en vez de global y reintento del frontend ante 502/503.
+  Resultado a 1 CPU en local: Barioth 19,8 s → **2,7 s** (score 43,09 →
+  42,78, −0,7 %, suelos intactos: Bonus salud 3, Punto débil 3, Bonus
+  afinidad 7, Anja II), Safi 5,7 s → **1,5 s** (39,48 → 38,78). En Render
+  debería quedar en ~20 s en frío y ~0 en caché.
+- **Seguridad**: cabeceras (CSP estricta, nosniff, frame-ancestors 'none',
+  Referrer-Policy, Permissions-Policy, COOP, HSTS en HTTPS), límite de
+  tasa por IP en `/api/hunt` y `/api/builds` (60/min, 429 con
+  Retry-After), topes de query (16 KB) y cuerpo POST (32 KB), validación
+  de ids/rangos/listas con topes, errores genéricos sin rutas ni trazas,
+  métodos mínimos (solo GET y el POST de comparar), SQL parametrizado
+  (los f-strings restantes son nombres internos de tabla/columna en
+  pipeline, sin entrada de usuario) y escape XSS en frontend (`esc()`).
+  Nota en DESPLIEGUE.md de qué cubre Render (HTTPS) y qué no.
+- **Verificación**: 57 tests OK (17 nuevos: imágenes Render, perfil,
+  rendimiento/deadline, seguridad con servidor real), `node --check` OK.
