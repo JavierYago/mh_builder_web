@@ -760,3 +760,232 @@ responden 200 `image/webp`. La URL desplegada respondía 200 con la CSP
 antigua (aún sin este parche; durante la comprobación dio 502 unos
 minutos, probablemente reinicio de la instancia gratuita). Javier debe
 descomprimir el parche, hacer push y esperar el redespliegue.
+
+## Corrección posterior 9: optimizador exacto y rápido (sin cambiar builds)
+
+La corrección 7 recortaba la búsqueda en Render y eso cambiaba la
+recomendación (Safi 39,48 → 38,78 con set Azure Age). Esta corrección
+ataca la causa raíz para que el modo normal sea rápido sin tocar
+resultados, y deja el modo bajo recurso como red de seguridad que ya no
+empeora Safi.
+
+**Causa raíz (perfilado, Safi RM 45 espadas dobles en frío):** 2 armas
+candidatas × ~115 finalistas × relleno de adornos voraz. Cada hueco
+evaluaba ~50 adornos recalculando el valor entero del estado
+(`Scorer.value`, con frozenset de caché de ~20 habilidades): 201.847
+llamadas a `value()` y el 65 % del tiempo en `_fill_decos`. Además se
+reordenaban las piezas candidatas cientos de veces por arma (`sorted`
+con `piece_value` como clave, 1.967 ordenaciones por build) y cada fase
+reevaluaba los finalistas.
+
+**Cambios (todos exactos en modo normal, mismas fórmulas y empates):**
+
+- `Scorer.gain()`: ganancia marginal exacta de un adorno/amuleto/pieza
+  tocando solo las habilidades que cambian (topes, afinidad, Bonus
+  críticos, bonificaciones que dependen del crítico, suelos y penalización
+  por afinidad >100 %). Test que fija `gain == value(después) -
+  value(antes)` con y sin suelos.
+- `Scorer` precalcula topes con/sin secreto, tipo de término por
+  habilidad, suelos y potencial de bonificación por nº de piezas; fuera
+  la caché de valor por frozenset (apenas acertaba y crecía sin límite).
+- Haz: candidatos, valor de pieza y listas ordenadas por
+  hueco/habilidad/bonificación se calculan una vez por arma; cada estado
+  arrastra puntuación, afinidad e info de bonificaciones, y el hijo se
+  puntúa con ganancia marginal cuando no hay bonificación/secreto nuevo.
+  Adornos preparados una vez por arma y reutilizados en los ~115
+  rellenos; finalistas idénticos se rellenan una sola vez.
+- `GameData`: rangos de bonificación en una consulta (antes ~80) y JSON
+  repetido (huecos/filo/requisitos) parseado una vez por texto.
+- Modo bajo recurso: `seed_valuable` vuelve a 8 (con 5 quedaba fuera la
+  semilla de Toque del maestro, 6ª bonificación en valor, y salía el set
+  Azure Age). Resto de recortes validados caso a caso.
+
+**Tiempos en frío en esta máquina (antes → después, modo normal):**
+Safi espadas dobles ~5,3-6,7 s → ~1,0-1,4 s (score 39,48, Bergel Vetra,
+suelos Bonus salud 3 / rompe-partes 3 / Mejora de balance 1, idéntica);
+Safi espada larga 17,6 → ~2,5-3,5 s (90,32); Alatreon 13,6 → ~2,0 s
+(64,44); Rathalos RM 8,2 → ~1,4 s (42,55); Magnamalo Rise 2,4 → ~0,5 s
+(73,32); Arkveld Wilds 5,0 → ~1,2-1,9 s (31,45); Barioth Cynodon
+19,8 s a 1 CPU → ~2,6-3,8 s (43,09). En caché, ~0 s. La varianza es de
+la CPU compartida de esta máquina; el orden de magnitud es ~5×.
+
+**Modo bajo recurso (Render):** Safi ~0,5-0,9 s en frío local con score
+39,71 (permutación Káiser/Velkhana algo mejor que la normal, suelos
+cumplidos; ya no el 38,78 Azure Age), Barioth ~0,6-1,0 s (42,78,
+−0,7 %), Magnamalo 73,03 (−0,4 %), resto de casos conocidos iguales o
+mejores. Arranque en modo producción verificado en local
+(`LOCAL_IMAGES=0`, bajo recurso, deadline 40): portada 200 en 0,03 s,
+`/api/hunt/64?rank=master&weapon=dual-blades&hr=45&first=1` 200 en
+0,58 s en frío y 0,005 s en caché, Barioth Cynodon 0,57 s. En Render
+free (CPU ~8-10× más lenta según lo medido) debería quedar en unos
+5-10 s en frío, sin acercarse al 502; el deadline de 40 s sigue como
+red de seguridad.
+
+**Descartado con datos:** precalcular builds de cacería por defecto en
+la BD serían 4.550 combinaciones (monstruo × rango × clase, sin contar
+rango del jugador ni perfil) y ~100 MB de JSON (~26 MB comprimido),
+frente a ~1 s de cálculo exacto y caché en memoria. Recortes de haz en
+modo normal también descartados: `per_kind` 22→16 ya cambiaba Barioth
+Cynodon (43,09 → 42,78) y el ganador entre finalistas puede venir del
+puesto ~60-120 del orden aproximado, así que podar finalistas por
+puntuación aproximada no es seguro.
+
+**Verificación:** suite completa 62 tests OK (3 nuevos en
+`tests/test_rendimiento_optimizer.py`: ganancia exacta, Safi 39,48 en
+normal y no-empeora en bajo recurso, con umbral de tiempo generoso);
+matriz de fiabilidad 90 builds, 0 fallos y 9 avisos en modo normal, y
+0 fallos y 10 avisos en bajo recurso. Sin cambios de nombres ni de
+comportamiento de progresión/inventario/arma fijada. La funcionalidad de
+farmeo de joyas Jagras/Lavasioth **no** va en este parche: sigue anotada
+para el siguiente, como pidió Javier («ahora solo anotalo»).
+
+## Corrección posterior 10: farmeo Jagras/Lavasioth, README de currículum y CI
+
+Preparada proactivamente (2026-12-14) tras preguntar Javier «algo más que
+haya que hacer, arreglar o mejorar?»; pendiente de que él descomprima el
+parche y haga push (Render redespliega solo; GitHub correrá los tests).
+
+- **Farmeo de joyas básicas (lo anotado en NOTAS_SIGUIENTE_PARCHE.md):**
+  `jewel_farming()` en `backend/hunt.py` añade, en World rango alto y
+  maestro y solo si la build lleva joyas de nivel 1-3, dos bloques de
+  evento de rango alto: Gran Jagras (cantidad; truco de la barriga llena:
+  vomita brillantes que siempre son piedras de adorno, repetir sin matarlo
+  rápido) y Lavasioth curtido (calidad/piedras deformadas, raras de nivel
+  2-3; truco de Javier: a cada salto lanza lava y puede soltar una joya
+  brillante, recogerla antes de que desaparezca y terminar la misión para
+  las recompensas). Son bloques informativos sin lista propia de joyas:
+  cada joya sigue apareciendo una sola vez bajo su mejor fuente, ninguna
+  de las dos rutas se presenta como fuente de combinadas de nivel 4 (el
+  texto lo dice y remite a «Desciende la furia del trueno» RM < 100 y
+  «Día de ruina» RM 100), con inventario activo el panel sigue vacío y
+  Rise/Wilds no cambian. Sin cambios de frontend: el panel ya renderiza
+  bloques por fuente.
+- **README de currículum:** cabecera nueva en español orientada a
+  reclutador (demo en vivo, problema que resuelve —la mejor build montable
+  según progreso, monstruos cazados e inventario real, no un set ideal—,
+  cómo funciona el optimizador: beam search, modelo de daño con hitzones,
+  afinidad efectiva con techo y suelos defensivos por monstruo, y
+  honestidad: optimizador algorítmico, sin LLM ni ML) con números contados
+  en la BD (8.685 armas, 3.900 piezas, 184 monstruos, 1.008 adornos, 500
+  amuletos, 616 builds precalculadas), matriz de 90 builds con 0 fallos,
+  despliegue Render, seguridad (CSP, rate limit) y proxy de miniaturas con
+  caché. Corregido lo que ya era falso: la sección de imágenes decía que
+  todo se guardaba en local y nunca dependía de hotlinks (en producción va
+  por `/thumb` con CSP `img-src 'self'`) y el conteo de monstruos (183 →
+  184). El contenido técnico en inglés se conserva debajo.
+- **CI en GitHub:** `.github/workflows/tests.yml` corre la suite en cada
+  push y pull request con Python 3.11 y 3.12, instalando solo
+  `requirements-runtime.txt` (los tests no importan los scrapers;
+  beautifulsoup4 fuera) y con `LOCAL_IMAGES=0`, como en Render. La BD
+  `data/mh_builder.sqlite3` ya viaja en el repo.
+- **Verificación:** comando exacto del workflow
+  (`python -m unittest discover -s tests -v`) desde una copia limpia sin
+  `.env` ni `data/images`, con venv nuevo y solo dependencias de runtime:
+  **66 tests OK en 56 s** (4 nuevos en `tests/test_farmeo_joyas.py`: ambas
+  rutas en rango alto y maestro con joyas 1-3 sin duplicar joyas, ninguna
+  como fuente de nivel 4 y sin rutas si solo hay nivel 4, trucos de Jagras
+  y de Lavasioth de Javier en el texto, inventario activo y Rise/Wilds sin
+  rutas). Python 3.11 no está disponible en esta máquina (solo 3.12): esa
+  pata de la matriz se verificará en el primer push a GitHub; el código no
+  usa sintaxis posterior a 3.11. Arranque local en modo producción
+  (`LOCAL_IMAGES=0`, bajo recurso): portada 200 y build de Safi'jiiva
+  RM 45 con los bloques de Gran Jagras y Lavasioth tras selladas/vales/
+  fundición. Sin cambios de JS (no hizo falta `node --check`).
+
+## Corrección posterior 11: oráculo exacto, gap del beam y hoja de ruta
+
+A partir de las ideas que Javier trajo de Claude (2026-12-14): medir cuánto
+se equivoca el beam search y cubrir lo aleatorio del endgame. Implementada
+la primera prioridad (oráculo y métricas) y evaluado el resto.
+
+### Oráculo CP-SAT y métricas (`scripts/oracle_eval.py`)
+
+- Instancias reducidas de casos reales (16: World/Rise/Wilds, varias
+  clases y etapas): subconjunto de piezas (≤10 por hueco), amuletos (≤10)
+  y adornos (≤24) del caso real, con el arma ya elegida por el
+  optimizador completo. Beam, baseline voraz y oráculo ven exactamente el
+  mismo universo (por debajo de los recortes internos del beam).
+- El oráculo es CP-SAT (OR-Tools, solo evaluación:
+  `requirements-eval.txt`, fuera de producción) codificando la misma
+  función objetivo: niveles topados con secretos, afinidad con techo y
+  penalización por sobrante, Bonus críticos/Elemento crítico escalados
+  por afinidad, bonificaciones de conjunto, suelos con penalización y
+  selección lexicográfica por suelos (tier·1000 + valor), límites del
+  supuesto realista de adornos, defensa y penalización por set completo
+  sin bonificación. Los huecos dependen de las piezas: factibilidad de
+  adornos por desigualdades de Hall por umbral de tamaño (y por tipo de
+  hueco en Wilds). La solución se reevalúa con `Scorer` y un test
+  comprueba factibilidad (huecos y límites) y que exacto ≥ beam ≥ voraz
+  en tier/valor.
+- **Resultados (16 casos): beam óptimo en 7/16 (43,8 %), gap medio
+  0,53 %, gap máximo 2,37 %** (Barioth Cynodon RM 45); voraz gap medio
+  5,38 %, máximo 10,90 %. Latencia beam p50 0,08 s / p95 0,16 s en la
+  instancia reducida; exacto p50 0,18 s / p95 5,35 s. Nodos medios:
+  beam ~4.091 estados expandidos, CP-SAT ~8.254 ramas. El gap es % del
+  daño total estimado según el modelo.
+- **El oráculo destapó gap real y se corrigió la búsqueda:** en el
+  subconjunto rápido el gap inicial era 2,20 % medio / 3,96 % máximo. El
+  haz podaba óptimos con una sola bonificación (Toque del maestro sin
+  segunda bonificación: las semillas solo enumeraban parejas). Añadidas
+  semillas exactas de una bonificación y búsqueda local por intercambios
+  de una pieza/amuleto con relleno de adornos (acotada; en bajo recurso
+  menos intercambios y rondas): subconjunto rápido a 0,31 % medio /
+  0,88 % máximo. La build completa de Safi'jiiva RM 45 también mejoró
+  de score en el modelo.
+- **Honestidad en README:** ya no «la mejor build», sino «la mejor según
+  su modelo, con ~0,5 % de gap medio de búsqueda en instancias
+  reducidas», con tabla voraz/beam/exacto y limitaciones. La medición no
+  cubre la elección de arma (ordenada por potencia, se prueban unas
+  pocas) ni la poda de candidatos del caso completo, ni valida el modelo
+  de daño contra el juego.
+
+### Puntos de veterano contra el código
+
+| Punto | Estado | Detalle |
+|---|---|---|
+| Ataque real vs mostrado (World) | **Cubierto** | `attack_raw = display / bloat` por clase; el optimizador usa el real y el mostrado solo para presentación. Elemento con factor de pantalla por juego. |
+| Valores de movimiento / peso elemental | **Parcial** | Un escalar `MOTION` por clase, igual en los 3 juegos (`meta.py`); el término elemental no lleva frecuencia de golpe explícita, el peso emerge del cociente raw/elemento. Sin perfiles de combo (SAED vs hacha, tiro cargado vs dash-dance) ni cap elemental por arma. Corrección: tabla por juego/clase + frecuencia elemental explícita (0,5–1 día) y calibración contra builds conocidas (1–2 días). |
+| Shelling / fial / munición / revestimientos | **Datos parciales, modelo no** | Todo vive en `weapons.extra` sin validar: World shelling+fial, `ammo_config` opaco y arco sin coatings; Rise casi nada estructurado; Wilds lo mejor (`shell`, `phial`, `coatings[]`, `ammo[]`). El modelo solo leía `category`/`handicraft`. **Corregido lo barato:** gating de pesos por arma concreta (`_gate_weights`): hacha cargada de fial elemental ya no valora Artillería y una ballesta de Wilds solo valora los tipos de tiro de su munición. Pendiente: bonus en `weapon_power` por shelling tipo+nivel, fial, coating de potencia y ammo rápida/capacidad (1–2 días) y rescrapear munición World/Rise estructurada (~1 día). |
+| Zonas por parte y estado | **Parcial** | Hitzones por parte y casos especiales bien resueltos (fases Kulve, variantes Alatreon), pero el objetivo promedia las 3 mejores partes físicas y elementales **por separado** (parte Frankenstein), descarta estados entre paréntesis (roto/enfurecido/supercrítico), valora Punto débil siempre como zona ablandada sin ablandar el hitzone de daño, y Wilds no trae hitzones de herida. Corrección: 1–2 partes coherentes ponderadas por accesibilidad + fórmula de ablandado/herida en hitzone y Punto débil (1–2 días). |
+| Uptime de condicionales | **Parcial → mejorado** | Antes solo Instigador 0,7 y Poder latente 0,5 (y este solo en afinidad); Máximo potencial anulado en espadas dobles/arco. **Corregido:** `UPTIME` generalizado aplicado al peso lineal (Rendimiento máximo 0,6, Coalescencia 0,5, Guardia ofensiva 0,6, Contraataque 0,5, Explosión 0,7, Crítico en cadena 0,8, Incursión 0,6, Resentimiento 0,5, Heroísmo 0,3, Poder latente también en ataque, Máximo potencial 0,7 en afinidad fuera de clases con drenaje). Pendiente: incompatibilidades (Rendimiento máximo con Resentimiento/Heroísmo, Coalescencia con suelos antiplaga) y calibración de valores. |
+
+### Hoja de ruta evaluada (qué ya existe y orden recomendado)
+
+1. **Inventario aleatorio propio** (impacto muy alto): hoy Rise genera un
+   talismán *objetivo* sintético por etapa, no el del jugador; Wilds
+   descarta talismanes aleatorios; Artian/Gogma sin rolls ni refuerzos;
+   qurious crafting inexistente; Safi valorada sin despertar y Kulve
+   aleatoria excluida. Reutilizar el mecanismo de pieza sintética
+   editable + «Mi equipo actual»: talismán Rise/Wilds y rolls
+   Safi/Kulve/Artian/qurious como entrada del jugador (2–4 días según
+   alcance). Es lo que más vale para el endgame real.
+2. **«Siguiente mejora» con coste:** «Mi equipo actual» ya compara y
+   ordena cambios, pero el impacto es heurístico e incomparable entre
+   tipos y solo apunta a la build recomendada. Reoptimizar el mejor
+   cambio único (pieza/arma/adorno) con coste en materiales y farmeo
+   (1–2 días sobre lo existente).
+3. **Control de habilidad del usuario** («novato/medio/experto» +
+   exigir/prohibir habilidad y fijar/excluir piezas): los suelos/pesos
+   internos ya existen; falta API+UI (0,5–1 día). Es el prerrequisito
+   para lenguaje natural → restricciones.
+4. **Compartir build por URL:** el hash ya codifica
+   juego/monstruo/rango/clase, pero progreso, inventario, arma fijada y
+   equipo actual viven en localStorage: serializar el estado en la URL
+   (0,5 día).
+5. **Pareto daño/supervivencia:** hoy un único escalar con suelos; la
+   defensa es desempate (0,002/punto) sin EHP. Devolver el frente
+   daño/EHP desde los finalistas del haz (2–3 días).
+6. **Lenguaje natural → restricciones:** LLM solo genera JSON validado
+   contra el control de habilidad; evaluar con ~150 frases etiquetadas y
+   F1 por restricción. Sin el punto 3 no hay dónde aterrizarlo.
+7. **OCR de capturas** (adornos/equipo): el más caro y frágil; comparar
+   plantillas+OCR contra modelo pequeño con exactitud por campo/fila
+   sobre capturas no usadas para ajustar. Al final.
+8. **Heurística aprendida para el beam:** solo si el gap lo justifica;
+   con 0,53 % medio no compensa frente a semillas/búsqueda local.
+   Humo descartado: red que prediga daño, RL para builds, RAG sobre la
+   wiki y recomendadores sin usuarios.
+9. **Datos por parche:** versionar la BD por actualización de contenido
+   (Wilds sigue recibiendo contenido; la expansión Ascendance llega en
+   2027 según la prensa que trajo Javier) y comprobar la última
+   actualización incluida en los scrapers antes de darla por cubierta.

@@ -1,6 +1,106 @@
 # 🐉 Monster Hunter Build Crafter & Guide
 
-An interactive, full-stack web application designed to serve as a comprehensive guide and dynamic build optimizer for the Monster Hunter franchise. This tool currently supports *Monster Hunter World (Iceborne)*, *Monster Hunter Rise (Sunbreak)*, *Monster Hunter Wilds*, and *Monster Hunter Outlanders*.
+**▶ Demo en vivo: https://mh-builder-web.onrender.com**
+(plan gratuito de Render: si lleva un rato sin visitas, la primera carga
+puede tardar ~1 minuto en despertar la instancia).
+
+## Qué problema resuelve
+
+Las guías de builds de Monster Hunter suelen recomendar el set ideal de
+final del juego: equipo de monstruos que aún no has derrotado y adornos
+raros que no tienes. Esta aplicación recomienda **la mejor build según su modelo
+que puedes montar en cada momento del juego** (con el gap de búsqueda
+medido contra un oráculo exacto: ver «¿Cuánto se equivoca el beam
+search?» abajo), según tu rango, los monstruos que ya
+has cazado («Mi progreso») y tu inventario real de adornos («Mis adornos»),
+para *Monster Hunter World (Iceborne)*, *Rise (Sunbreak)* y *Wilds*, con la
+interfaz y los nombres del juego en español de España. Cada recomendación
+se explica: por qué esa arma y no la alternativa, qué permutación de
+armadura gana, qué suelos defensivos exige el monstruo, qué mantos llevar y
+dónde farmear las joyas que te faltan.
+
+## Cómo funciona el optimizador
+
+Es un **optimizador algorítmico** (sin LLM ni ML: búsqueda y modelo de daño
+propios, deterministas y testeables):
+
+* **Modelo de daño por monstruo:** hitzones reales de las mejores partes,
+  debilidades elementales, filo, afinidad efectiva con techo del 100 %
+  (incluido Bonus punto débil solo si hay zona ≥45) y valor marginal exacto
+  de cada habilidad, bonificación de conjunto y adorno.
+* **Búsqueda en haz (beam search)** sobre permutaciones de piezas de
+  armadura y bonificaciones de conjunto, con relleno voraz de adornos
+  respetando huecos e inventario real si se indica.
+* **Suelos defensivos por monstruo** que la búsqueda no puede sacrificar
+  por daño: Bonus salud 3 en rango maestro, Bonus rompe-partes 3 y Mejora
+  de balance 1 en cercos, y resistencias según el monstruo (Anti nitro 3
+  contra Brachydios colérico, Antidraco 3 contra Alatreon…), con aviso y
+  plan B si no caben con tus adornos.
+* **Progresión real:** desbloqueos por rango y cadenas de misiones; los
+  monstruos especiales no se asumen cazados por defecto, así que nunca
+  recomienda equipo imposible de forjar en tu momento del juego.
+
+## Números del proyecto
+
+* Base de datos SQLite propia: **8.685 armas, 3.900 piezas de armadura,
+  184 monstruos, 1.008 adornos, 500 amuletos y 616 builds precalculadas**
+  por etapas entre los tres juegos, generada por un pipeline de scrapers
+  con auditoría de datos.
+* **72 tests** (`python -m unittest discover -s tests`), ejecutados
+  automáticamente en GitHub Actions en cada push y pull request, más una
+  matriz de fiabilidad de **90 builds** (monstruos × clases × etapas ×
+  juegos) que verifica invariantes de progresión, suelos e inventario:
+  0 fallos. Eso demuestra que no rompe; que acierta lo mide el oráculo.
+* Una build de cacería en frío se calcula en ~1 s en local y se cachea en
+  memoria; en Render (CPU gratuita muy limitada) un modo de bajo recurso
+  con deadline blando evita los timeouts sin cambiar apenas el resultado.
+
+## ¿Cuánto se equivoca el beam search? (oráculo exacto)
+
+`scripts/oracle_eval.py` compara el optimizador contra el **óptimo exacto
+de la misma función objetivo** calculado con CP-SAT (OR-Tools, solo
+herramienta de evaluación: `pip install -r requirements-eval.txt`), en
+instancias reducidas de casos reales (subconjunto de piezas/amuletos/
+adornos, arma ya elegida): 16 casos entre los tres juegos, varias clases
+y etapas. Baseline voraz incluido.
+
+| Método | Óptimos | Gap medio | Gap máximo | Latencia p50 / p95 |
+|---|---|---|---|---|
+| Voraz (pieza a pieza) | — | 5,38 % | 10,90 % | — |
+| Beam search + semillas + búsqueda local | 7/16 (43,8 %) | **0,53 %** | **2,37 %** | 0,08 s / 0,16 s |
+| Exacto CP-SAT (oráculo) | 16/16 | 0 % | 0 % | 0,18 s / 5,35 s |
+
+El gap es % del daño total estimado según el modelo, no contra el juego:
+la recomendación es «la mejor según el modelo, con ~0,5 % de gap medio de
+búsqueda en instancias reducidas», no «siempre la mejor». El oráculo ya
+pagó su coste: destapó que el haz podaba óptimos con una sola
+bonificación de conjunto (p. ej. Toque del maestro sin segunda
+bonificación); añadir semillas exactas de una bonificación y búsqueda
+local por intercambios bajó el gap del subconjunto rápido de 2,20 % medio
+/ 3,96 % máximo a 0,31 % / 0,88 %. Limitaciones de la medición: no cubre
+la elección de arma ni la poda de candidatos del caso completo, y el
+modelo de daño sigue siendo un proxy (un valor de movimiento por clase,
+pesos por nivel de habilidad con uptime estimado en condicionales).
+
+## Ingeniería
+
+* **Stack:** FastAPI + SQLite (solo lectura en producción) y frontend
+  vanilla HTML/CSS/JS, sin frameworks.
+* **Despliegue:** Docker en Render (plan free), con la BD dentro de la
+  imagen; ver `DESPLIEGUE.md`.
+* **Seguridad:** CSP estricta (`img-src 'self'`), cabeceras de seguridad,
+  límite de tasa por IP en los endpoints caros, topes de tamaño y
+  validación de entradas, SQL parametrizado y escape XSS en el frontend.
+* **Imágenes:** en producción todas pasan por un proxy propio de
+  miniaturas (`/thumb`, lista blanca de dominios, sin SSRF) que reduce a
+  WebP de 256 px, recorta cada pieza de los renders de set completo y
+  cachea en disco; en local se sirven las copias de `data/images`.
+
+La documentación técnica detallada sigue abajo (en inglés).
+
+---
+
+An interactive, full-stack web application designed to serve as a comprehensive guide and dynamic build optimizer for the Monster Hunter franchise. This tool currently supports *Monster Hunter World (Iceborne)*, *Monster Hunter Rise (Sunbreak)* and *Monster Hunter Wilds* (Outlanders is registered in the catalog, pending a public database).
 
 ## 🎯 Core Features
 
@@ -53,9 +153,9 @@ without downloading), `--images` (cache every remote image locally in `data/imag
 
 ### Hunt mode (build against a monster)
 
-`#/caceria` lets you pick a monster (183 across World/Iceborne, Rise/Sunbreak and Wilds), the quest rank
+`#/caceria` lets you pick a monster (184 across World/Iceborne, Rise/Sunbreak and Wilds), the quest rank
 (low / high / master) and a weapon class; `/api/hunt/{monster}?rank=&weapon=` computes the build on demand
-(cached in memory, < 1 s).
+(~1 s cold locally, then cached in memory).
 
 * Monster data (`backend/scrapers/monsters.py`): hitzones per part, elemental/status weaknesses, ranks it
   appears in (from reward tables), icon. World from MHWorldData, Rise from Kiranico, Wilds from mhdb.
@@ -75,7 +175,7 @@ without downloading), `--images` (cache every remote image locally in `data/imag
 
 * World / Iceborne weapons: 4K renders from mhworld.kiranico.com, served through `/thumb` (downloaded once, cropped to the weapon and cached as 256 px WebP in `data/images/thumbs`; host whitelisted).
 * Wilds weapons and armor: mhwilds.kiranico.com thumbnails. Rise: Kiranico. World base armor: mhw-db.
-* Every image is validated (exists, decodes, not blank) and stored locally in `data/images`, so the site never depends on hotlinks.
+* Locally, images are validated (exists, decodes, not blank) and stored in `data/images`. In production `data/images` does not ship (too heavy for the free tier): every remote image goes through the app's own `/thumb` proxy instead (domain whitelist, no open proxy/SSRF, 16 MB cap), which downscales to 256 px WebP, crops each piece out of Fextralife full-set renders, and caches on disk with immutable headers — so the browser only ever talks to this origin (CSP `img-src 'self' data:`) and never depends on a third-party CDN being reachable from the visitor's connection.
 * Gaps are filled from the Fextralife wikis: weapon/piece pages, and for Iceborne armor each piece is cropped from the full-set render.
 * The ~1.5% with no public image anywhere (mostly Rise collab/event gear) show the weapon class icon or the piece silhouette tinted by rarity; failed loads fall back the same way in the browser.
 

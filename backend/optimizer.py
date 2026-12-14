@@ -41,12 +41,14 @@ def _params() -> dict:
     validó contra la matriz de fiabilidad y casos conocidos: diferencias
     ≤0,7 % de score y suelos intactos."""
     if config.LOW_RESOURCE:
-        return dict(beam=64, per_kind=14, final=16, charm_beam=32,
-                    seed_valuable=8, seed_charm_beam=96, seed_finalists=48,
-                    exact_keep=96, max_picks=3, deco_keep=48, per_sig=8)
+        return dict(beam=64, per_kind=14, final=12, charm_beam=24,
+                    seed_valuable=8, seed_charm_beam=64, seed_finalists=32,
+                    exact_keep=64, max_picks=3, deco_keep=48, per_sig=8,
+                    swap_per_kind=6, swap_charms=4, swap_rounds=2, hill_starts=1)
     return dict(beam=BEAM, per_kind=PER_KIND, final=FINAL, charm_beam=60,
                 seed_valuable=8, seed_charm_beam=256, seed_finalists=128,
-                exact_keep=256, max_picks=5, deco_keep=80, per_sig=12)
+                exact_keep=256, max_picks=5, deco_keep=80, per_sig=12,
+                swap_per_kind=12, swap_charms=8, swap_rounds=6, hill_starts=1)
 
 
 # --------------------------------------------------------------------------- datos
@@ -374,8 +376,17 @@ ELEMENT_ATTACK_SKILLS = {"Fire Attack", "Water Attack", "Thunder Attack", "Ice A
 # Tiempo activo estimado de habilidades condicionales. Instigador exige monstruo
 # enfurecido: en el cerco de Safi'jiiva (fases, aggro rotando, supercrítico) no es
 # el 100 % que asumía el modelo, y por eso Instigador 5 + Bonus ataque 7 ganaban a
-# Elemento crítico. Poder latente tarda en activarse y dura poco.
-UPTIME = {"Agitator": 0.7, "Latent Power": 0.5}
+# Elemento crítico. Poder latente tarda en activarse y dura poco. El resto
+# (Rendimiento máximo exige vida llena, Coalescencia una plaga activa, Guardia
+# ofensiva bloquear en el momento justo...) tampoco rinde al 100 %: sin este
+# descuento el modelo sesga hacia condicionales «gratis» frente al núcleo
+# consistente. Valores estimados y visibles aquí para poder calibrarlos.
+UPTIME = {"Agitator": 0.7, "Latent Power": 0.5, "Maximum Might": 0.7,
+          "Peak Performance": 0.6, "Coalescence": 0.5, "Offensive Guard": 0.6,
+          "Counterstrike": 0.5, "Burst": 0.7, "Chain Crit": 0.8,
+          "Foray": 0.6, "Resentment": 0.5, "Heroics": 0.3,
+          "Adrenaline Rush": 0.6, "Resuscitate": 0.5, "Bloodlust": 0.7,
+          "Antivirus": 0.7}
 # Bonus de afinidad sin stamina llena: con espadas dobles (modo demonio) y arco la
 # stamina está drenada casi siempre, así que no rinde aunque la build lo lleve.
 STAMINA_DRAIN_CLASSES = {"dual-blades", "bow"}
@@ -446,6 +457,8 @@ class Scorer:
             else:
                 kind = self._LINEAR
             base, full = self._caps.get(name, (7, 7))
+            if kind == self._LINEAR:
+                wt = wt * UPTIME.get(name, 1.0)
             self._info[name] = (wt, base, full, kind)
         # Suelos precalculados: (nombre, nivel, penalización, tope base, tope pleno).
         self._floor_list = []
@@ -698,6 +711,38 @@ def _floor_spec(spec):
 
 
 # --------------------------------------------------------------------------- optimizador
+def _gate_weights(weights: dict, weapon: dict) -> dict:
+    """Anula pesos de habilidades que el arma concreta no puede aprovechar.
+
+    Los datos de proyectil/fial/munición viven en weapon["extra"] y antes no
+    entraban en el modelo: una hacha cargada de fial elemental valoraba
+    Artillería igual que una de impacto, y una ballesta apilaba a la vez
+    habilidades de tiro normal, perforante y de dispersión aunque solo
+    llevara un tipo de munición útil."""
+    extra = weapon.get("extra") or {}
+    wtype = weapon.get("weapon_type_id")
+    if wtype == "charge-blade":
+        phial = str(extra.get("phial") or "").lower()
+        if "element" in phial:
+            weights["Artillery"] = 0.0
+            weights["Artillery Secret"] = 0.0
+    if wtype in ("light-bowgun", "heavy-bowgun"):
+        ammo = extra.get("ammo")
+        if isinstance(ammo, list) and ammo:
+            kinds = {str(a.get("kind") or "").lower() for a in ammo
+                     if isinstance(a, dict)}
+            shot_skills = {
+                "normal": ("Normal/Rapid Up", "Normal Shots", "Rapid Fire Up"),
+                "pierce": ("Pierce Up", "Pierce Shots"),
+                "spread": ("Spread/Power Shots", "Spread Up"),
+            }
+            for kind, skills in shot_skills.items():
+                if not any(kind in k for k in kinds):
+                    for sk in skills:
+                        weights[sk] = 0.0
+    return {k: v for k, v in weights.items() if v > 0 or k == "_floors"}
+
+
 def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str, excludes: list[str],
              target: dict | None = None, adjust=None, owned_decos: dict | None = None,
              element: str | None = None, weapon_id: int | None = None):
@@ -811,7 +856,7 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
     for power, share, color, w in picks:
         if best is not None and deadline and time.monotonic() > deadline:
             break  # presupuesto agotado: se devuelve la mejor hasta ahora
-        weights = meta.profile(weapon_type, w["element"], share)
+        weights = _gate_weights(meta.profile(weapon_type, w["element"], share), w)
         if w["extra"].get("handicraft") is False:
             weights.pop("Handicraft", None)  # filo ya al máximo: Artesanía no aporta nada
         elif color == "purple" and "Handicraft" in weights:
@@ -860,7 +905,8 @@ def _slot_values(decos, weights):
 
 
 def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=None,
-                    elem_share=0.0, floors=None, deco_limits=None, deadline=None):
+                    elem_share=0.0, floors=None, deco_limits=None, deadline=None,
+                    stats=None):
     """Busca la mejor armadura+amuleto+adornos para un arma.
 
     Rendimiento (Render free): el orden de candidatos, los empates y las
@@ -1042,6 +1088,8 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
                                     score2 + scorer.bonus_potential(b2), aff2, child_info))
                     else:
                         nxt.append(_state(pieces + (prep,), s2, b2, sv2))
+            if stats is not None:
+                stats["nodes"] = stats.get("nodes", 0) + len(nxt)
             # Orden estable por puntuación con potencial: a igual puntuación,
             # el orden de generación (como la ordenación con clave de antes).
             nxt.sort(key=lambda st: -st[5])
@@ -1087,6 +1135,8 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
             # cubrirlos; penalizarlos aquí podaba combos como Káiser/Velkhana,
             # que cumplen salud/rompe-partes con adornos y amuleto elemental.
             # El valor final tras rellenar adornos sí aplica los suelos.
+            if stats is not None:
+                stats["nodes"] = stats.get("nodes", 0) + len(nxt)
             nxt.sort(key=lambda st: -st[5])
             selected = nxt[:finalists]
             if floors:
@@ -1169,25 +1219,38 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
                 break
     valuable.sort(reverse=True)
     seen_final = {_pieces_sig(st[0][:5]) for st in beam}
+
+    def add_seed(bid1, need1, bid2=None, need2=0):
+        seed_cands = {}
+        for kind in KINDS:
+            chosen = {}
+            for bid in (bid1, bid2):
+                if bid is None:
+                    continue
+                for p in by_kind_bonus.get((kind, bid), [])[:4]:
+                    chosen.setdefault(p["id"], p)
+            for p in by_kind[kind][:4 if bid2 is None else 2]:
+                chosen.setdefault(p["id"], p)
+            seed_cands[kind] = [prepared[p["id"]] for p in chosen.values()] or [None]
+        seed_states = exact_bonus_states(seed_cands, bid1, need1, bid2, need2)
+        if stats is not None:
+            stats["nodes"] = stats.get("nodes", 0) + len(seed_states)
+        for st in finish_beam(seed_states, charm_beam=P["seed_charm_beam"],
+                              finalists=P["seed_finalists"]):
+            sig = _pieces_sig(st[0][:5])
+            if sig not in seen_final:
+                seen_final.add(sig)
+                beam.append(st)
+
+    # Semillas de UNA bonificación: el oráculo exacto encontró óptimos con
+    # Toque del maestro sin segunda bonificación (Káiser 3 + piezas sueltas)
+    # que el haz podaba y las semillas por parejas no generaban.
+    for _wt, bid, need in valuable[:P["seed_valuable"]]:
+        add_seed(bid, need)
     for i, (_wt1, bid1, need1) in enumerate(valuable[:P["seed_valuable"]]):
         for _wt2, bid2, need2 in valuable[i + 1:P["seed_valuable"]]:
-            if need1 + need2 > 5:
-                continue
-            seed_cands = {}
-            for kind in KINDS:
-                chosen = {}
-                for bid in (bid1, bid2):
-                    for p in by_kind_bonus.get((kind, bid), [])[:4]:
-                        chosen.setdefault(p["id"], p)
-                for p in by_kind[kind][:2]:
-                    chosen.setdefault(p["id"], p)
-                seed_cands[kind] = [prepared[p["id"]] for p in chosen.values()] or [None]
-            seed_states = exact_bonus_states(seed_cands, bid1, need1, bid2, need2)
-            for st in finish_beam(seed_states, charm_beam=P["seed_charm_beam"], finalists=P["seed_finalists"]):
-                sig = _pieces_sig(st[0][:5])
-                if sig not in seen_final:
-                    seen_final.add(sig)
-                    beam.append(st)
+            if need1 + need2 <= 5:
+                add_seed(bid1, need1, bid2, need2)
 
     # Finalistas ordenados por valor aproximado: si el deadline corta, ya
     # se han rellenado adornos en los mejores y la build devuelta es buena.
@@ -1196,6 +1259,7 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
     core_floors = {n: spec for n, spec in (floors or {}).items()
                    if _floor_spec(spec)[1] >= 14.0}
     seen_fill = set()
+    evaluated = []
     for pieces, sk, bc, _sv, _s0, _s1, _aff, _info in beam:
         if best is not None and deadline and time.monotonic() > deadline:
             break
@@ -1208,6 +1272,9 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
         if fill_sig in seen_fill:
             continue
         seen_fill.add(fill_sig)
+        if stats is not None:
+            stats["nodes"] = stats.get("nodes", 0) + 1
+            stats["finalists_filled"] = stats.get("finalists_filled", 0) + 1
         skills, placed = _fill_decos(data, scorer, weapon, armor_pieces, Counter(sk), bc, useful_decos, charm,
                                      owned_decos, deco_limits=deco_limits,
                                      prepared=prepared_decos)
@@ -1219,6 +1286,7 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
                 value -= 1.5  # se prefieren sets mixtos (regla de negocio)
         cand = dict(value=value, pieces=armor_pieces, charm=charm, skills=skills,
                     bonus_counts=bc, decos=placed)
+        evaluated.append(cand)
         if best is None or value > best["value"]:
             best = cand
         # Suelos duros de verdad: si algún finalista los cumple tras rellenar
@@ -1235,7 +1303,103 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
             # sacrifique el núcleo por defensa.
             if best_core is None or value > best_core["value"]:
                 best_core = cand
-    return best_feasible or best_core or best
+    chosen = best_feasible or best_core or best
+    # Búsqueda local por intercambios de una pieza/amuleto (hill climbing).
+    # El oráculo exacto (scripts/oracle_eval.py) mostró gap del beam: la
+    # combinación óptima a veces ni llega a finalista porque la puntuación
+    # aproximada del haz (sin adornos) la poda. Cambiar una pieza cada vez
+    # desde la mejor build, rellenando adornos en cada intento, cierra la
+    # mayor parte de ese gap con coste acotado (menos en bajo recurso).
+    def _tier_of(skills):
+        if all(skills.get(n, 0) >= _floor_spec(spec)[0]
+               for n, spec in (floors or {}).items()):
+            return 2
+        if core_floors and all(skills.get(n, 0) >= _floor_spec(spec)[0]
+                               for n, spec in core_floors.items()):
+            return 1
+        return 0
+
+    def _evaluate(pieces, charm):
+        sk = Counter(w_skills)
+        bc = Counter()
+        for p in pieces:
+            if p:
+                sk.update(p["skills"])
+                bc.update(p["bonus_ids"])
+        if charm:
+            sk.update(charm["skills"])
+        skills, placed = _fill_decos(
+            data, scorer, weapon, pieces, sk, bc, useful_decos, charm,
+            owned_decos, deco_limits=deco_limits, prepared=prepared_decos)
+        value = scorer.value(skills, bc) + sum(
+            (p["defense_max"] or 0) * 0.002 for p in pieces if p)
+        set_ids = [p["set_id"] for p in pieces if p]
+        if len(set_ids) == 5 and len(set(set_ids)) == 1:
+            granted, _ = scorer.bonus_effects(bc)
+            if not granted:
+                value -= 1.5
+        return dict(value=value, pieces=list(pieces), charm=charm,
+                    skills=skills, bonus_counts=bc, decos=placed)
+
+    swap_pieces = {kind: by_kind[kind][:P["swap_per_kind"]] for kind in KINDS}
+    swap_charms = [c for c, _items, _sv, _res in useful_charms[:P["swap_charms"]]]
+
+    def hill_climb(start):
+        current = start
+        for _round in range(P["swap_rounds"]):
+            if deadline and time.monotonic() > deadline:
+                break
+            current_key = (_tier_of(current["skills"]), current["value"])
+            improved = None
+            trials = []
+            for idx, kind in enumerate(KINDS):
+                for p in swap_pieces[kind]:
+                    if current["pieces"][idx] and p["id"] == current["pieces"][idx]["id"]:
+                        continue
+                    trials.append((current["pieces"][:idx] + [p]
+                                   + current["pieces"][idx + 1:], current["charm"]))
+            for c in swap_charms:
+                if (c is None) != (current["charm"] is None) or (
+                        c and current["charm"]
+                        and (c.get("key") or c["id"])
+                        != (current["charm"].get("key") or current["charm"]["id"])):
+                    trials.append((list(current["pieces"]), c))
+            for pieces, charm in trials:
+                if deadline and time.monotonic() > deadline:
+                    break
+                if stats is not None:
+                    stats["nodes"] = stats.get("nodes", 0) + 1
+                cand = _evaluate(pieces, charm)
+                key = (_tier_of(cand["skills"]), cand["value"])
+                if key > current_key and (improved is None
+                                          or key > (_tier_of(improved["skills"]),
+                                                    improved["value"])):
+                    improved = cand
+            if improved is None:
+                break
+            current = improved
+        return current
+
+    # Varios arranques: el mejor finalista puede ser un óptimo local; otros
+    # finalistas cercanos llegan a cuencas distintas (p. ej. con bonificación).
+    starts, seen_start = [], set()
+    for cand in sorted(evaluated,
+                       key=lambda c: -(_tier_of(c["skills"]) * 1000 + c["value"])):
+        sig = tuple(p["id"] if p else 0 for p in cand["pieces"])
+        if sig in seen_start:
+            continue
+        seen_start.add(sig)
+        starts.append(cand)
+        if len(starts) >= P["hill_starts"]:
+            break
+    if chosen not in starts:
+        starts = [chosen] + starts[:P["hill_starts"] - 1]
+    for start in starts:
+        cand = hill_climb(start)
+        if (_tier_of(cand["skills"]), cand["value"]) > \
+                (_tier_of(chosen["skills"]), chosen["value"]):
+            chosen = cand
+    return chosen
 
 
 def _pieces_sig(pieces) -> tuple:

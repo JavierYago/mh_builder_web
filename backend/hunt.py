@@ -566,6 +566,40 @@ def jewel_farming(build: dict, game: str, rank: str, player_rank: int | None,
         if jewels:
             out.append(dict(source=title, detail=detail,
                             jewels=sorted(jewels, key=lambda d: (-d["size"], d["label"]))))
+    # Rutas básicas de evento (rango alto) para las joyas de nivel 1-3 de
+    # World, también útiles ya en rango maestro: son la forma clásica de
+    # llenar la caja de adornos básicos. Van como bloques informativos sin
+    # lista propia de joyas para no duplicar las de los bloques de arriba
+    # (cada joya aparece una sola vez, bajo su mejor fuente) y nunca como
+    # fuente de combinadas de nivel 4, que ninguna de las dos da.
+    if game == "world" and rank in ("high", "master") and any(
+            d["size"] <= 3 for d in counts.values()):
+        out.append(dict(
+            source="Evento rango alto · Gran Jagras (cantidad, niveles 1-3)",
+            detail=("Para las joyas de nivel 1-3 de arriba, la misión de evento "
+                    "de rango alto del Gran Jagras es la ruta de cantidad: muchas "
+                    "joyas, de calidad baja. Truco: no lo mates rápido. Con la "
+                    "barriga llena, al pegarle vomita objetos brillantes que "
+                    "siempre son piedras de adorno; recógelos, deja que vuelva a "
+                    "comer y repite hasta que deje de vomitar joyas, y entonces "
+                    "mátalo o abandona quedándote lo recogido. No da combinadas "
+                    "de nivel 4."),
+            jewels=[]))
+        out.append(dict(
+            source="Evento rango alto · Lavasioth curtido (calidad, niveles 1-3)",
+            detail=("Para las joyas de nivel 1-3 de arriba, la misión de evento "
+                    "de rango alto del Lavasioth curtido es la ruta de calidad: "
+                    "menos joyas, pero más piedras deformadas, donde pueden salir "
+                    "las raras de nivel 2-3 (p. ej. otra Joya de destrucción 2, "
+                    "Joya ablandadora 2, Joya crítica 2, Joya tenaz 3 o incluso "
+                    "Joya de ataque 1). Truco: a cada salto lanza lava y puede "
+                    "soltar una joya brillante; estate atento al suelo tras cada "
+                    "salto y recoge los brillantes antes de que desaparezcan, y "
+                    "termina la misión para cobrar también las recompensas. "
+                    "Tampoco da combinadas de nivel 4: para esas, ya en rango "
+                    "maestro, «Desciende la furia del trueno» (RM < 100) y "
+                    "«Día de ruina» (RM 100)."),
+            jewels=[]))
     return out
 
 
