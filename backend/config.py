@@ -51,11 +51,17 @@ WILDS_KIRANICO_URL = os.getenv("WILDS_KIRANICO_URL", "https://mhwilds.kiranico.c
 
 def image_url(local_name, remote_url):
     """URL de imagen según el modo: local (/images) solo si data/images existe
-    en este servidor; en Render (LOCAL_IMAGES=0) siempre la remota de la BD.
+    en este servidor. Sin imágenes locales (Render) se sirve a través del
+    proxy de miniaturas propio (/thumb): el navegador no depende de que el
+    CDN de Kiranico/Fextralife sea alcanzable desde su conexión, y los
+    renders de set de Fextralife se recortan por pieza en el servidor.
     Único sitio que decide: si algún módulo monta /images a mano, en Render
     dará 404 porque data/images no viaja en la imagen Docker."""
     if USE_LOCAL_IMAGES and local_name:
         return f"/images/{local_name}"
+    if remote_url and remote_url.startswith("https://"):
+        from urllib.parse import quote
+        return f"/thumb?src={quote(remote_url, safe='')}"
     return remote_url
 
 

@@ -719,3 +719,44 @@ tener 60 de 71 en «Mi progreso», y petición de proteger la web pública.
   Nota en DESPLIEGUE.md de qué cubre Render (HTTPS) y qué no.
 - **Verificación**: 57 tests OK (17 nuevos: imágenes Render, perfil,
   rendimiento/deadline, seguridad con servidor real), `node --check` OK.
+
+## Corrección posterior 8: fotos de armas y armaduras en producción
+
+Javier confirmó que la build en Render ya tarda 7 s, pero las fotos de
+armas y armaduras salían como iconos genéricos (Rebanadoras Anja II,
+piezas Káiser/Velkhana). Diagnóstico, dos causas distintas:
+
+- **Armaduras World**: 1.183 piezas apuntan a renders de set completo de
+  Fextralife (`static0.fextralifeimages.com/...#head`); en local se
+  servía el recorte de `data/images`, pero en producción ese dominio no
+  estaba ni en la CSP `img-src` ni en la lista blanca del frontend
+  (`safeImg`), así que la imagen se descartaba y salía la silueta.
+- **Armas World**: el render 4K de Kiranico pasaba por `/thumb`, pero el
+  resto de imágenes remotas las pedía el navegador directamente al CDN,
+  que desde la conexión de Javier ya había dado timeout en local.
+
+Solución: **proxy propio con caché para todas las imágenes remotas**.
+Sin imágenes locales, `config.image_url()` devuelve `/thumb?src=...` y
+el frontend hace lo mismo con cualquier URL remota permitida; la CSP
+queda `img-src 'self' data:`. `backend/thumbs.py` acepta solo https de
+los 4 dominios de la BD con rutas de imagen (sin proxy abierto/SSRF),
+descarga con tope de 16 MB y timeout, reduce a WebP de 256 px, recorta
+la pieza en los renders de set de Fextralife según el fragmento
+(#head/#chest/#arms/#waist/#legs) y cachea en disco con cabecera
+immutable de un mes. Máximo 2 generaciones simultáneas para no tumbar
+la instancia gratuita de 512 MB decodificando renders 4K en paralelo.
+En local con `data/images` todo sigue igual.
+
+Alternativa medida y descartada: incluir las miniaturas en el repo.
+Son 13.724 URLs distintas entre los tres juegos; la muestra generada
+(arma World 7,1 KB, piezas Káiser/Velkhana 2,8-4,7 KB, Rise/Wilds
+1-2,9 KB) extrapola a decenas de MB en el repo y en cada parche,
+frente a caché bajo demanda de lo que realmente se visita.
+
+Verificación: muestra de los 4 dominios generada y recortes revisados
+visualmente; servidor local con `LOCAL_IMAGES=0` + `MH_LOW_RESOURCE=1`:
+build de Barioth Cynodon con arma y 5 piezas por `/thumb`, las 6
+responden 200 `image/webp`. La URL desplegada respondía 200 con la CSP
+antigua (aún sin este parche; durante la comprobación dio 502 unos
+minutos, probablemente reinicio de la instancia gratuita). Javier debe
+descomprimir el parche, hacer push y esperar el redespliegue.

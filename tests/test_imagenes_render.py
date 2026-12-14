@@ -9,7 +9,7 @@ import re
 import unittest
 from pathlib import Path
 
-from backend import app, config
+from backend import app, config, thumbs
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -21,18 +21,37 @@ class ImagenesRenderTest(unittest.TestCase):
     def tearDown(self):
         config.USE_LOCAL_IMAGES = self._local
 
-    def test_sin_imagenes_locales_se_usa_la_url_remota(self):
+    def test_sin_imagenes_locales_se_usa_el_proxy_propio(self):
+        # El navegador no debe depender del CDN (a Javier cdn.kiranico.net le
+        # daba timeout): sin data/images, toda foto va por /thumb.
         config.USE_LOCAL_IMAGES = False
         self.assertEqual(config.image_url("abc.png", "https://cdn.kiranico.net/x.png"),
-                         "https://cdn.kiranico.net/x.png")
+                         "/thumb?src=https%3A%2F%2Fcdn.kiranico.net%2Fx.png")
         self.assertIsNone(config.image_url("abc.png", None))
+
+    def test_proxy_solo_dominios_de_la_bd(self):
+        for ok in ("https://cdn.kiranico.net/file/kiranico/mhworld-web/images/wp/factory/sou/GvFOsoM.jpg",
+                   "https://mhwilds.kiranico.net/tex_thumbnail/it1100_0001.webp",
+                   "https://assets.mhw-db.com/armor/abc.png",
+                   "https://static0.fextralifeimages.com/file/monsterhunterworld/a/a1/set.png#head"):
+            self.assertTrue(thumbs.allowed(ok), ok)
+        for bad in ("https://evil.example/x.jpg",
+                    "https://cdn.kiranico.net@evil.example/x.jpg",
+                    "http://cdn.kiranico.net/file/kiranico/x.jpg",
+                    "https://cdn.kiranico.net/file/kiranico/../secret.jpg",
+                    "https://static0.fextralifeimages.com/file/monsterhunterworld/a.png#evil"):
+            self.assertFalse(thumbs.allowed(bad), bad)
+
+    def test_csp_img_solo_propio(self):
+        self.assertIn("img-src 'self' data:;", app.CSP)
 
     def test_con_imagenes_locales_se_sirve_desde_images(self):
         config.USE_LOCAL_IMAGES = True
         self.assertEqual(config.image_url("abc.png", "https://cdn.kiranico.net/x.png"),
                          "/images/abc.png")
-        self.assertEqual(config.image_url(None, "https://cdn.kiranico.net/x.png"),
-                         "https://cdn.kiranico.net/x.png")
+        # Sin archivo local concreto, también proxy (nunca CDN directo).
+        self.assertTrue(config.image_url(None, "https://cdn.kiranico.net/x.png")
+                        .startswith("/thumb?src="))
 
     def test_builds_precalculadas_reescriben_images_a_remoto(self):
         config.USE_LOCAL_IMAGES = False
@@ -42,7 +61,7 @@ class ImagenesRenderTest(unittest.TestCase):
                  "weapon": {"image": "/images/no-existe.png"},
                  "nota": "texto sin imagen"}
         fixed = app._fix_images(build)
-        self.assertEqual(fixed["armor"][0]["image"], row["icon_url"])
+        self.assertEqual(fixed["armor"][0]["image"], config.image_url(None, row["icon_url"]))
         self.assertIsNone(fixed["weapon"]["image"])
         self.assertEqual(fixed["nota"], "texto sin imagen")
 

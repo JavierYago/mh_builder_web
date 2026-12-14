@@ -32,12 +32,13 @@ async function api(path) {
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const nm = (o) => esc(o?.name_es || o?.name || "");
-const IMG_HOSTS = /^https:\/\/(assets\.mhw-db\.com|cdn\.kiranico\.net|mhwilds\.kiranico\.net)\//;
-const HEAVY = /^https:\/\/cdn\.kiranico\.net\/file\/kiranico\/mhworld-web\/images\/wp\/factory\//;
+const IMG_HOSTS = /^https:\/\/(assets\.mhw-db\.com|cdn\.kiranico\.net|mhwilds\.kiranico\.net|static0\.fextralifeimages\.com)\//;
 const safeImg = (u) => {
   if (typeof u !== "string") return null;
-  if (HEAVY.test(u)) return `/thumb?src=${encodeURIComponent(u)}`; // render 4K -> miniatura local
-  return IMG_HOSTS.test(u) || u.startsWith("/images/") || u.startsWith("/static/") ? u : null;
+  // Toda imagen remota se pide al proxy propio: el CDN puede no ser
+  // alcanzable desde la conexión del visitante y la CSP solo permite 'self'.
+  if (IMG_HOSTS.test(u)) return `/thumb?src=${encodeURIComponent(u)}`;
+  return u.startsWith("/images/") || u.startsWith("/static/") || u.startsWith("/thumb?") ? u : null;
 };
 const img = (u, cls = "", alt = "") => {
   const s = safeImg(u);

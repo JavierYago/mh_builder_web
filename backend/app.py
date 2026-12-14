@@ -24,7 +24,7 @@ if config.CORS_ORIGINS:
     app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET"])
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-       "font-src https://fonts.gstatic.com; img-src 'self' data: https://assets.mhw-db.com https://cdn.kiranico.net https://mhwilds.kiranico.net; "
+       "font-src https://fonts.gstatic.com; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'")
 
 
@@ -231,7 +231,7 @@ def _fix_images(obj):
         return obj
     if isinstance(obj, str):
         if obj.startswith("/images/"):
-            return _remote_images().get(obj[len("/images/"):])
+            return config.image_url(None, _remote_images().get(obj[len("/images/"):]))
         return obj
     if isinstance(obj, dict):
         return {k: _fix_images(v) for k, v in obj.items()}
@@ -519,7 +519,7 @@ async def hunt_compare(request: Request, monster_id: int = Path(..., ge=1, le=10
 
 
 @app.get("/thumb")
-def thumb(src: str = Query(..., max_length=200)):
+def thumb(src: str = Query(..., max_length=300)):
     """Miniatura cacheada de un render remoto pesado (solo URLs de la lista blanca)."""
     if not thumbs.allowed(src):
         raise HTTPException(400, "Origen de imagen no permitido")

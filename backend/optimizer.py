@@ -32,12 +32,17 @@ FINAL = 28
 
 def _params() -> dict:
     """Tamaños de búsqueda. En producción limitada (Render free) se recorta
-    el haz y las permutaciones: la calidad apenas se mueve (los finalistas
-    buenos entran igual por las semillas de bonificación) y el tiempo cae
-    varias veces, que es lo que evita el 502."""
+    el haz y las permutaciones y el tiempo cae varias veces, que es lo que
+    evita el 502. Ojo: seed_valuable no baja de 8 ni en bajo recurso: con 5
+    quedaba fuera la bonificación de Toque del maestro (6ª en valor para
+    espadas dobles de hielo) y contra Safi'jiiva salía un set Azure Age peor
+    (38,78) en vez del Káiser/Velkhana (39,48 en normal, 39,71 en bajo
+    recurso, suelos núcleo cumplidos en ambos). El resto de recortes se
+    validó contra la matriz de fiabilidad y casos conocidos: diferencias
+    ≤0,7 % de score y suelos intactos."""
     if config.LOW_RESOURCE:
         return dict(beam=64, per_kind=14, final=16, charm_beam=32,
-                    seed_valuable=5, seed_charm_beam=96, seed_finalists=48,
+                    seed_valuable=8, seed_charm_beam=96, seed_finalists=48,
                     exact_keep=96, max_picks=3, deco_keep=48, per_sig=8)
     return dict(beam=BEAM, per_kind=PER_KIND, final=FINAL, charm_beam=60,
                 seed_valuable=8, seed_charm_beam=256, seed_finalists=128,
@@ -76,25 +81,42 @@ class GameData:
 
         self.bonuses = {}
         for b in q("SELECT * FROM set_bonuses WHERE game_id=?", game_id):
-            ranks = [dict(r) for r in q("SELECT pieces, skill_name, description FROM set_bonus_ranks "
-                                         "WHERE bonus_id=? ORDER BY pieces", b["id"])]
-            self.bonuses[b["id"]] = dict(id=b["id"], name=b["name"], name_es=b["name_es"], ranks=ranks)
+            self.bonuses[b["id"]] = dict(id=b["id"], name=b["name"], name_es=b["name_es"], ranks=[])
+        # Rangos en una sola consulta (antes una por bonificación: ~80 por juego
+        # en la primera petición en frío).
+        for r in q("SELECT r.bonus_id, r.pieces, r.skill_name, r.description "
+                   "FROM set_bonus_ranks r JOIN set_bonuses b ON b.id=r.bonus_id "
+                   "WHERE b.game_id=? ORDER BY r.bonus_id, r.pieces", game_id):
+            bonus = self.bonuses.get(r["bonus_id"])
+            if bonus is not None:
+                bonus["ranks"].append(dict(pieces=r["pieces"], skill_name=r["skill_name"],
+                                           description=r["description"]))
+        # JSON repetido (huecos, filo, requisitos): se parsea una vez por texto
+        # distinto. Los objetos compartidos solo se leen, nunca se mutan.
+        _json_cache = {}
+
+        def parse(text, default):
+            if not text:
+                return default
+            if text not in _json_cache:
+                _json_cache[text] = json.loads(text)
+            return _json_cache[text]
         sets = {r["id"]: dict(r) for r in q("SELECT * FROM armor_sets WHERE game_id=?", game_id)}
         self.sets = sets
 
         self.weapons = []
         for r in q("SELECT * FROM weapons WHERE game_id=?", game_id):
             d = dict(r)
-            d["slots"] = json.loads(d["slots"] or "[]")
-            d["sharpness"] = json.loads(d["sharpness"]) if d["sharpness"] else None
-            d["sharpness_max"] = json.loads(d["sharpness_max"]) if d["sharpness_max"] else None
-            d["extra"] = json.loads(d["extra"]) if d["extra"] else {}
+            d["slots"] = parse(d["slots"], [])
+            d["sharpness"] = parse(d["sharpness"], None)
+            d["sharpness_max"] = parse(d["sharpness_max"], None)
+            d["extra"] = parse(d["extra"], {})
             d["skills"] = wsk.get(d["id"], {})
             self.weapons.append(d)
         self.armor = []
         for r in q("SELECT * FROM armor_pieces WHERE game_id=?", game_id):
             d = dict(r)
-            d["slots"] = json.loads(d["slots"] or "[]")
+            d["slots"] = parse(d["slots"], [])
             d["skills"] = ask.get(d["id"], {})
             st = sets.get(d["set_id"]) or {}
             d["bonus_ids"] = [b for b in (st.get("bonus_id"), st.get("group_bonus_id")) if b]
@@ -121,7 +143,7 @@ class GameData:
 
         for coll in (self.weapons, self.armor, self.charms):
             for it in coll:
-                it["requires"] = [frozenset(g) for g in json.loads(it.get("requires") or "[]")]
+                it["requires"] = [frozenset(g) for g in parse(it.get("requires"), [])]
         # Correcciones de disponibilidad que la fuente no trae como requisito:
         # - Armas de Safi'jiiva / Kulve Taroth: recompensa de cerco, exigen haberlo cazado
         #   (venían con requires vacío y podían recomendarse contra el propio Safi'jiiva).
@@ -551,7 +573,13 @@ class Scorer:
         return wt * (min(lvl, 3) + 0.6 * max(0, lvl - 3))
 
     def value(self, skills: Counter, bonus_counts: Counter, apply_floors: bool = True) -> float:
+        return self._value_aff(skills, bonus_counts, apply_floors)[0]
+
+    def _value_aff(self, skills, bonus_counts, apply_floors=True):
+        """value() más la afinidad y la info de bonificaciones, para que la
+        expansión del haz pueda reutilizarlas en los estados hijos."""
         granted, v, unlocked = self._bonus_info(bonus_counts)
+        const = v
         aff = self.weapon_affinity
         for name, table, uptime in self._affinity_table:
             lvl = skills.get(name, 0)
@@ -567,7 +595,8 @@ class Scorer:
                 continue
             wt, base, full, kind = entry
             cap = full if name in unlocked else base
-            v += self._term(kind, wt, lvl if lvl < cap else cap, crit_factor)
+            lvl = lvl if lvl < cap else cap
+            v += wt * lvl if kind == 0 else self._term(kind, wt, lvl, crit_factor)
         # En estados parciales del haz no se penalizan los suelos: aún faltan piezas,
         # amuleto y adornos por rellenar, y penalizarlos podaba rutas como
         # Káiser/Velkhana (sin salud/rompe-partes inherentes) antes de completarlas.
@@ -585,7 +614,7 @@ class Scorer:
             # Afinidad por encima del 100 % es desperdicio: penaliza para que el buscador
             # prefiera gastar esos huecos en otra cosa (antes sumaba como si rindiera).
             v -= (aff - 100) * 0.3
-        return v
+        return v, aff, (granted, const, unlocked)
 
     def gain(self, skills: Counter, bonus_counts: Counter, additions,
              apply_floors: bool = True) -> float:
@@ -598,24 +627,36 @@ class Scorer:
         return self.gain_ctx(skills, additions, granted, unlocked,
                              self.affinity(skills), apply_floors)
 
+    def prepare_additions(self, additions):
+        """Resuelve (habilidad, nivel) a tuplas con peso/tope/suelo/afinidad ya
+        buscados: en el relleno se preparan ~80 adornos una vez en vez de
+        resolverlos en cada una de las cientos de ganancias por finalista."""
+        info, floors, affinity = self._info, self._floor_by_name, self._affinity_by_name
+        return tuple((name, add, info.get(name), floors.get(name), affinity.get(name))
+                     for name, add in additions)
+
     def gain_ctx(self, skills, additions, granted, unlocked, aff_old,
                  apply_floors: bool = True) -> float:
         """gain() con el contexto (bonificaciones otorgadas, secretos y afinidad
         actual) ya calculado: en el relleno de adornos y en la expansión de
         amuletos ese contexto es el mismo para cientos de candidatos."""
+        return self.gain_resolved(skills, self.prepare_additions(additions),
+                                  granted, unlocked, aff_old, apply_floors)
 
+    def gain_resolved(self, skills, resolved, granted, unlocked, aff_old,
+                      apply_floors: bool = True, return_aff: bool = False):
         aff_new = aff_old
-        for name, add in additions:
-            entry = self._affinity_by_name.get(name)
-            if entry is not None:
-                table, uptime = entry
+        for name, add, _info, _floor, affinity_entry in resolved:
+            if affinity_entry is not None:
+                table, uptime = affinity_entry
                 old = skills.get(name, 0)
                 aff_new += (table[min(old + add, len(table) - 1)]
                             - table[min(old, len(table) - 1)]) * uptime
         crit_old = max(0.0, min(aff_old, 100)) / 100
         crit_new = max(0.0, min(aff_new, 100)) / 100
         delta = 0.0
-        if crit_new != crit_old:
+        crit_changed = crit_new != crit_old
+        if crit_changed:
             for g in granted:
                 delta += (self._granted_weight(g, crit_new)
                           - self._granted_weight(g, crit_old))
@@ -625,21 +666,20 @@ class Scorer:
                 wt, base, full, _kind = entry
                 cap = full if "Critical Boost" in unlocked else base
                 lvl = skills.get("Critical Boost", 0)
-                add = next((a for n, a in additions if n == "Critical Boost"), 0)
-                delta += (self._term(1, wt, min(lvl + add, cap), crit_new)
-                          - self._term(1, wt, min(lvl, cap), crit_old))
-        for name, add in additions:
-            if name == "Critical Boost" and crit_new != crit_old:
-                continue  # ya contado arriba con ambos factores
-            entry = self._info.get(name)
-            if entry is not None:
+                add = next((a for n, a, *_ in resolved if n == "Critical Boost"), 0)
+                delta += wt * (min(lvl + add, cap) * crit_new
+                               - min(lvl, cap) * crit_old)
+        for name, add, entry, floor_entry, _aff in resolved:
+            if entry is not None and not (crit_changed and name == "Critical Boost"):
                 wt, base, full, kind = entry
                 cap = full if name in unlocked else base
                 old = skills.get(name, 0)
-                delta += (self._term(kind, wt, min(old + add, cap), crit_new)
-                          - self._term(kind, wt, min(old, cap), crit_old))
-            floor_entry = self._floor_by_name.get(name) if apply_floors else None
-            if floor_entry is not None:
+                if kind == 0:
+                    delta += wt * (min(old + add, cap) - min(old, cap))
+                else:
+                    delta += (self._term(kind, wt, min(old + add, cap), crit_new)
+                              - self._term(kind, wt, min(old, cap), crit_old))
+            if apply_floors and floor_entry is not None:
                 _n, floor, penalty, base, full = floor_entry
                 cap = full if name in unlocked else base
                 old = skills.get(name, 0)
@@ -649,7 +689,7 @@ class Scorer:
                     delta += (max(0, missing_old) - max(0, missing_new)) * penalty
         # Penalización por afinidad sobrante.
         delta -= (max(0.0, aff_new - 100) - max(0.0, aff_old - 100)) * 0.3
-        return delta
+        return (delta, aff_new) if return_aff else delta
 
 
 def _floor_spec(spec):
@@ -832,8 +872,9 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
     (sorted con piece_value como clave) y se reevaluaban los finalistas en
     cada fase: era la mitad del tiempo tras optimizar el relleno de adornos.
     Estado del haz: (piezas preparadas + amuleto, habilidades, bonificaciones,
-    valor de huecos, puntuación sin potencial, puntuación con potencial),
-    donde puntuación = value(sin suelos) + valor de huecos (+ potencial)."""
+    valor de huecos, puntuación sin potencial, puntuación con potencial,
+    afinidad, info de bonificaciones), donde puntuación = value(sin suelos)
+    + valor de huecos (+ potencial)."""
     P = _params()
     scorer = Scorer(data, weights, weapon, elem_share=elem_share, floors=floors)
     deco_value = {d["id"]: sum(weights.get(n, 0) * l for n, l in d["skills"].items())
@@ -944,12 +985,28 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
         for c in pool[24:]:
             if any(n in (floors or {}) for n in c["skills"]) and c["id"] not in keep_ids:
                 keep.append(c)
-        useful_charms = [(c, tuple(c["skills"].items()), _charm_slots(c)) for c in keep]
-        useful_charms.append((None, (), 0.0))
+        useful_charms = [(c, tuple(c["skills"].items()), _charm_slots(c),
+                         scorer.prepare_additions(c["skills"].items())) for c in keep]
+        useful_charms.append((None, (), 0.0, ()))
+
+    # Adornos preparados una vez por arma (antes se preparaban en cada uno de
+    # los ~115 rellenos de finalistas, con el mismo scorer y la misma lista).
+    prepared_decos = _prepare_decos(scorer, useful_decos, deco_limits,
+                                    data.game == "wilds")
+    # Habilidades de pieza resueltas bajo demanda (solo candidatas del haz).
+    resolved_pieces = {}
+
+    def _resolved_piece(prep):
+        resolved = resolved_pieces.get(prep[0]["id"])
+        if resolved is None:
+            resolved = resolved_pieces[prep[0]["id"]] = scorer.prepare_additions(prep[1])
+        return resolved
 
     def _state(pieces, sk, bc, sv):
-        score = scorer.value(sk, bc, apply_floors=False) + sv
-        return (pieces, sk, bc, sv, score, score + scorer.bonus_potential(bc))
+        value, aff, info = scorer._value_aff(sk, bc, apply_floors=False)
+        score = value + sv
+        return (pieces, sk, bc, sv, score, score + scorer.bonus_potential(bc),
+                aff, info)
 
     def run_beam(cands, width=None, finalists=None, charm_beam=None):
         width = width or P["beam"]; finalists = finalists or P["final"]
@@ -957,10 +1014,12 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
         beam = [_state((), w_skills, {}, w_slot_val)]
         for kind in KINDS:
             nxt = []
-            for pieces, sk, bc, sv, _s0, _s1 in beam:
+            for pieces, sk, bc, sv, score, _s1, aff, info in beam:
+                granted, const, unlocked = info
+                parent_value = score - sv
                 for prep in cands[kind]:
                     if prep is None:
-                        nxt.append(_state(pieces + (None,), sk, bc, sv))
+                        nxt.append((pieces + (None,), sk, bc, sv, score, _s1, aff, info))
                         continue
                     _p, items, bonus_ids, slot_sum, defense_val = prep
                     s2 = dict(sk)
@@ -969,8 +1028,20 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
                     b2 = dict(bc)
                     for b in bonus_ids:
                         b2[b] = b2.get(b, 0) + 1
-                    nxt.append(_state(pieces + (prep,), s2, b2,
-                                      sv + slot_sum + defense_val))
+                    sv2 = sv + slot_sum + defense_val
+                    child_info = scorer._bonus_info(b2)
+                    if child_info[0] == granted and child_info[2] == unlocked:
+                        # Sin bonificación nueva ni secreto nuevo, el valor del
+                        # hijo es el del padre más la ganancia marginal exacta
+                        # de la pieza (y el cambio de valor constante de set).
+                        delta, aff2 = scorer.gain_resolved(
+                            sk, _resolved_piece(prep), granted, unlocked, aff,
+                            apply_floors=False, return_aff=True)
+                        score2 = parent_value + delta + (child_info[1] - const) + sv2
+                        nxt.append((pieces + (prep,), s2, b2, sv2, score2,
+                                    score2 + scorer.bonus_potential(b2), aff2, child_info))
+                    else:
+                        nxt.append(_state(pieces + (prep,), s2, b2, sv2))
             # Orden estable por puntuación con potencial: a igual puntuación,
             # el orden de generación (como la ordenación con clave de antes).
             nxt.sort(key=lambda st: -st[5])
@@ -991,25 +1062,27 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
         charm_beam = charm_beam or P["charm_beam"]; finalists = finalists or P["final"]
         if charms:
             nxt = []
-            for pieces, sk, bc, sv, score, score_pot in beam[:charm_beam]:
+            for pieces, sk, bc, sv, score, score_pot, aff, info in beam[:charm_beam]:
                 # El amuleto solo añade habilidades: su efecto es la ganancia
                 # marginal exacta sobre el estado padre (sin suelos, como la
                 # puntuación aproximada), sin reevaluar el estado entero.
-                granted, _const, unlocked = scorer._bonus_info(bc)
-                aff = scorer.affinity(sk)
+                granted, _const, unlocked = info
                 potential = score_pot - score
                 parent_value = score - sv
-                for charm, items, charm_slot_val in useful_charms:
+                for charm, items, charm_slot_val, resolved in useful_charms:
                     if charm is None:
-                        nxt.append((pieces + (None,), sk, bc, sv, score, score_pot))
+                        nxt.append((pieces + (None,), sk, bc, sv, score, score_pot, aff, info))
                         continue
                     s2 = dict(sk)
                     for n, l in items:
                         s2[n] = s2.get(n, 0) + l
                     sv2 = sv + charm_slot_val
-                    score2 = parent_value + scorer.gain_ctx(
-                        sk, items, granted, unlocked, aff, apply_floors=False) + sv2
-                    nxt.append((pieces + (charm,), s2, bc, sv2, score2, score2 + potential))
+                    delta, aff2 = scorer.gain_resolved(
+                        sk, resolved, granted, unlocked, aff,
+                        apply_floors=False, return_aff=True)
+                    score2 = parent_value + delta + sv2
+                    nxt.append((pieces + (charm,), s2, bc, sv2, score2,
+                                score2 + potential, aff2, info))
             # Sin penalizar suelos todavía: los adornos (aún sin rellenar) pueden
             # cubrirlos; penalizarlos aquí podaba combos como Káiser/Velkhana,
             # que cumplen salud/rompe-partes con adornos y amuleto elemental.
@@ -1034,7 +1107,7 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
                         seen.add(sig)
                         selected.append(st)
             return selected
-        return [(p + (None,), s, b, v, s0, s1) for p, s, b, v, s0, s1 in beam[:finalists]]
+        return [(p + (None,), s, b, v, s0, s1, a, i) for p, s, b, v, s0, s1, a, i in beam[:finalists]]
 
     def exact_bonus_states(seed_cands, bid1, need1, bid2, need2, keep=None):
         keep = keep or P["exact_keep"]
@@ -1123,7 +1196,7 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
     core_floors = {n: spec for n, spec in (floors or {}).items()
                    if _floor_spec(spec)[1] >= 14.0}
     seen_fill = set()
-    for pieces, sk, bc, _sv, _s0, _s1 in beam:
+    for pieces, sk, bc, _sv, _s0, _s1, _aff, _info in beam:
         if best is not None and deadline and time.monotonic() > deadline:
             break
         armor_pieces = [prep[0] if prep else None for prep in pieces[:5]]
@@ -1136,7 +1209,8 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
             continue
         seen_fill.add(fill_sig)
         skills, placed = _fill_decos(data, scorer, weapon, armor_pieces, Counter(sk), bc, useful_decos, charm,
-                                     owned_decos, deco_limits=deco_limits)
+                                     owned_decos, deco_limits=deco_limits,
+                                     prepared=prepared_decos)
         value = scorer.value(skills, bc) + sum((p["defense_max"] or 0) * 0.002 for p in armor_pieces if p)
         set_ids = [p["set_id"] for p in armor_pieces if p]
         if len(set_ids) == 5 and len(set(set_ids)) == 1:
@@ -1177,15 +1251,36 @@ def _pieces_sig(pieces) -> tuple:
     return tuple(sig)
 
 
+def _prepare_decos(scorer, decos, deco_limits=None, wilds=False):
+    """Candidatos de adorno preparados para el relleno, agrupados por
+    (tipo de hueco, tamaño) en el orden original de la lista, para que los
+    empates se resuelvan igual que antes. Tupla por adorno: (hueco, id,
+    habilidades, es_combinado, tope_por_rareza, adorno, habilidades resueltas).
+    Se prepara una vez por arma y se reutiliza en todos los finalistas."""
+    rarity_caps = (deco_limits or {}).get("per_deco_rarity") or {}
+    prepared = []
+    for d in decos:
+        rarity = d.get("rarity") or 0
+        caps = [cap for min_rarity, cap in rarity_caps.items() if rarity >= min_rarity]
+        deco_skills = tuple(d["skills"].items())
+        prepared.append((d["slot"], d["id"], deco_skills,
+                         len(d["skills"]) > 1, min(caps) if caps else None, d,
+                         scorer.prepare_additions(deco_skills)))
+    needs = ("weapon", "armor") if wilds else (None,)
+    return {(need, size): [cand for cand in prepared
+                            if cand[0] <= size
+                            and (not need or cand[5]["kind"] in (need, "any"))]
+            for need in needs for size in (1, 2, 3, 4)}
+
+
 def _fill_decos(data, scorer, weapon, pieces, skills, bonus_counts, decos, charm=None, owned_decos=None,
-                deco_limits=None):
+                deco_limits=None, prepared=None):
     """Rellena los huecos de forma voraz por ganancia marginal exacta.
 
-    Rendimiento: los candidatos se preparan una vez por relleno (tuplas con
-    habilidades, tope por rareza ya resuelto y lista por tamaño/tipo de hueco
-    en el orden original, para que los empates se resuelvan igual) y la
-    ganancia se calcula con scorer.gain() en vez de reevaluar el estado
-    entero por cada adorno. La elección resultante es la misma."""
+    Rendimiento: candidatos preparados una vez por arma (ver _prepare_decos)
+    y ganancia marginal exacta (scorer.gain_resolved) en vez de reevaluar el
+    estado entero por cada adorno candidato. La elección resultante es la
+    misma que con la evaluación completa."""
     remaining = dict(owned_decos) if owned_decos is not None else None
     used_decos = {}
     combined4_used = 0
@@ -1201,24 +1296,9 @@ def _fill_decos(data, scorer, weapon, pieces, skills, bonus_counts, decos, charm
     # necesita un combinado. Antes se rellenaba de mayor a menor y una
     # Joya de fuerza 1 acababa en un hueco de nivel 3.
     slots.sort(key=lambda x: x[1])
-    # Candidatos preparados: (hueco, id, habilidades, es_combinado, tope_rareza, adorno).
-    # tope_rareza: copias máximas por rareza (el mínimo de los topes aplicables;
-    # antes se recorría el diccionario de topes por cada candidato).
-    rarity_caps = (deco_limits or {}).get("per_deco_rarity") or {}
-    prepared = []
-    for d in decos:
-        rarity = d.get("rarity") or 0
-        caps = [cap for min_rarity, cap in rarity_caps.items() if rarity >= min_rarity]
-        prepared.append((d["slot"], d["id"], tuple(d["skills"].items()),
-                         len(d["skills"]) > 1, min(caps) if caps else None, d))
     wilds = data.game == "wilds"
-    by_need_size = {}
-    for owner, size in slots:
-        need = ("weapon" if owner == "weapon" else "armor") if wilds else None
-        if (need, size) not in by_need_size:
-            by_need_size[(need, size)] = [
-                cand for cand in prepared
-                if cand[0] <= size and (not need or cand[5]["kind"] in (need, "any"))]
+    by_need_size = prepared if prepared is not None else _prepare_decos(
+        scorer, decos, deco_limits, wilds)
     per_deco_slot4 = (deco_limits or {}).get("per_deco_slot4", 99)
     total_combined4 = (deco_limits or {}).get("total_combined4", 99)
     total_slot4 = (deco_limits or {}).get("total_slot4", 99)
@@ -1226,12 +1306,12 @@ def _fill_decos(data, scorer, weapon, pieces, skills, bonus_counts, decos, charm
     # engarzar): se calcula una vez y la afinidad se mantiene al colocar.
     granted, _const, unlocked = scorer._bonus_info(bonus_counts)
     aff = scorer.affinity(skills)
-    gain_of = scorer.gain_ctx
+    gain_of = scorer.gain_resolved
     placed = []
     for owner, size in slots:
         need = ("weapon" if owner == "weapon" else "armor") if wilds else None
         best_gain, best = 0.0, None
-        for slot, deco_id, deco_skills, combined, rarity_cap, d in by_need_size[(need, size)]:
+        for slot, deco_id, deco_skills, combined, rarity_cap, d, resolved in by_need_size[(need, size)]:
             if remaining is not None and remaining.get(deco_id, 0) <= 0:
                 continue  # no tiene (más copias de) este adorno
             used = used_decos.get(deco_id, 0)
@@ -1246,7 +1326,7 @@ def _fill_decos(data, scorer, weapon, pieces, skills, bonus_counts, decos, charm
                     continue  # también los de nivel 4 de una habilidad son farmeo raro
             # Ganancia marginal real según el scorer (topes, afinidad efectiva, saturación
             # elemental), no suma lineal de pesos: así no gasta huecos en afinidad >100 %.
-            gain = gain_of(skills, deco_skills, granted, unlocked, aff)
+            gain = gain_of(skills, resolved, granted, unlocked, aff)
             if gain > best_gain + 1e-9 or (best and abs(gain - best_gain) < 1e-9 and slot < best[0]):
                 best_gain, best = gain, (slot, deco_id, deco_skills, combined, d)
         if best and best_gain > 0.01:
