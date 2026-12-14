@@ -1,0 +1,639 @@
+# Informe: mejora del recomendador de builds por progresión
+
+Fecha: 2026-12-13. Proyecto analizado: `mh_builder_web` (ZIP enviado por Javier).
+Copia de trabajo: `project/` junto a este informe. ZIP mejorado: `mh_builder_web_mejorado.zip`.
+
+> ⚠️ **Seguridad:** el ZIP original contenía un archivo `.env` (793 bytes, mismo tamaño que
+> `.env.example`). No se ha leído ni se incluye en el ZIP mejorado. Si contenía alguna clave
+> real, rótala: ha viajado por WhatsApp. Añade `.env` a tu lista de exclusiones al comprimir
+> (ya está en `.gitignore`, pero eso no afecta a un ZIP manual).
+
+## 1. Qué tienes (y es mucho)
+
+- **Stack:** FastAPI + SQLite (15 MB) + frontend vanilla HTML/CSS/JS, sin build step.
+- **Datos:** 8.685 armas, 3.900 piezas de armadura, 1.008 adornos, 500 amuletos, 530
+  habilidades, 184 monstruos y 616 builds precalculadas. Cobertura World/Iceborne,
+  Rise/Sunbreak y Wilds (Outlanders registrado sin datos). Fuentes: MHWorldData + mhw-db
+  (World), Kiranico (Rise), mhdb (Wilds), con nombres en español de España en gran parte
+  del catálogo.
+- **Arquitectura:** scrapers por juego → SQLite relacional (juego → expansión → equipo,
+  habilidades, bonificaciones de set, requisitos por monstruo, desbloqueos) → optimizador
+  (modelo de daño por arma + beam search de armadura + relleno voraz de adornos) → builds
+  precalculadas por escalón de progresión + modo cacería bajo demanda con zonas de golpe
+  reales del monstruo, amenazas defensivas y monstruos «no cazados» marcables.
+- Esto ya es un proyecto serio para currículum: datos reales, algoritmo propio, explicación
+  de la recomendación y UI completa. Lo que fallaba no era la base, era **el supuesto de
+  disponibilidad**: recomendaba la mejor build *del rango*, no la mejor build *que puedes
+  montar en ese momento*.
+
+## 2. Fallos encontrados, con evidencia
+
+Ejecuté el optimizador tal cual venía, en escalones de Iceborne y cacerías concretas
+(espadas dobles y gran espada). Ejemplos reales de la salida anterior:
+
+1. **El escalón RM 24 asumía cazados los especiales que acabas de desbloquear.**
+   Build genérica RM 24 de espadas dobles: *Locura Alatreon* + piezas de Brachydios
+   Colérico y Alatreon + yelmo γ+ de Velkhana. Es decir, para «empezar el endgame» te
+   pedía equipo de Alatreon, Brachydios Colérico y Velkhana Archicurtida (RM 100).
+   Contra Safi'jiiva a RM 45 recomendaba lo mismo: equipo de Alatreon y Brachydios
+   Colérico a quien aún no los ha derrotado (tu caso exacto).
+2. **Adornos infinitos y de endgame desde la historia.** RM 1 permitía adornos de rareza
+   10 y RM 6 combinados de nivel 4 de rareza 11, en copias ilimitadas (p. ej. tres
+   «Joya de salud/crítica 4» en la misma build). No existía forma de decir «estos son los
+   adornos que tengo»: tu restricción real (sin combinados de nivel 4, una Joya de
+   destrucción 2) era inexpresable.
+3. **La cacería se calculaba con el rango de inicio del escalón, no el tuyo.** A RM 45
+   bloqueaba todo lo desbloqueado entre RM 25 y 45, porque `blocked()` usaba `min_rank`
+   del escalón (24) en vez del rango del jugador.
+4. **Equipo sin requisito en los datos.** Armas de Safi'jiiva/Kulve y armadura de Kulve
+   (RM) venían con `requires` vacío: podían recomendarse contra el propio Safi'jiiva.
+   La armadura γ+ de Velkhana/Namielle (Archicurtidos, RM 100) solo requería el monstruo
+   normal, así que salía en RM 24. La Cigua de artesanía V (materiales de Fatalis) salía
+   en RM 24 porque la exclusión era por nombre («Fatalis») y el amuleto no lo lleva.
+5. **Alatreon: build sin Ataque de hielo y explicación contraria.** Salía Bergel Vetra
+   con **Ataque de hielo 0** (inviable para el derribo elemental) y el texto decía «su
+   mayor debilidad es Fuego» porque promediaba las zonas de golpe de los tres estados
+   (fuego/hielo/dragón). Además, las zonas supercríticas/rotas de Safi'jiiva inflaban el
+   objetivo a 75 % físico / 30 % elemental permanentes.
+6. **Afinidad sin techo ni interacción.** Bonus afinidad, Bonus punto débil, Instigador y
+   Bonus de afinidad sumaban linealmente sin importar pasar del 100 %; Bonus críticos y
+   Elemento crítico valían lo mismo con 20 % que con 100 % de afinidad. Bonus salud
+   (prácticamente obligatorio en Iceborne) pesaba 0,6 y se omitía en endgame.
+7. **Kjárr excluido como «aleatorio».** Las Kjárr tienen estadísticas fijas y Elemento
+   crítico integrado: son el meta elemental pre-Fatalis. Excluirlas dejaba Alatreon como
+   respuesta genérica para todo.
+8. **Elemento mostrado mal en World.** La UI y la explicación decían «36 de Hielo» en vez
+   de 360 (el valor guardado es el real para el modelo; World lo muestra ×10).
+9. **Inicio de Iceborne con equipo de Archicurtidos/festival.** RM 1 recomendaba Drachen
+   (Bégimo) y piezas γ de Nergigante (Archicurtido, RC 50) a quien acaba de llegar a
+   Seliana.
+
+## 3. Cambios hechos (quirúrgicos, sin reescribir)
+
+**Disponibilidad por momento del juego** (`catalog.py`, `optimizer.py`, `hunt.py`)
+- Cada escalón puede declarar `exclude_monsters`: monstruos cuyo equipo **no** se asume
+  cazado al llegar a ese escalón. En RM 24: Safi'jiiva, Alatreon, Fatalis, Brachydios
+  Colérico, Rajang Furioso, Rajang, Zinogre Estigio y Kulve Taroth. En RM 70: Fatalis.
+- Rareza de adornos por etapa: RM 1→8, RM 6→9, RM 15→10, RM 24/70→11, RM 100→12. Los
+  combinados de nivel 4 ya no aparecen durante la historia.
+- γ/Drachen/festival fuera de los primeros escalones; γ+ de Iceborne exige RM 100.
+- Armas de Safi'jiiva/Kulve y armadura de Kulve/Safi exigen haber cazado a su monstruo.
+- Kjárr permitido (condicionado a Kulve cazada); Taroth sigue excluido por aleatorio.
+  Armas de Safi'jiiva valoradas sin despertar, con nota en la explicación.
+- La cacería usa el **rango real del jugador** para desbloqueos.
+- Nueva casilla en la UI **«Aún no lo he cazado»** (activada por defecto, `first=1`): la
+  build para derrotar a un monstruo no usa equipo que requiera sus materiales.
+
+**Inventario de adornos poseídos** (`optimizer.py`, `app.py`)
+- `owned_decos=id:cantidad,...` en `/api/hunt/...` y `/api/builds/...`: solo se usan esos
+  adornos y nunca más copias de las que tienes. El relleno de huecos ahora usa la
+  **ganancia marginal real** del scorer (topes, afinidad, saturación), no suma lineal.
+
+**Objetivo de optimización** (`meta.py`, `optimizer.py`, `hunt.py`)
+- Afinidad efectiva estimada (arma + Bonus afinidad + Bonus punto débil ablandado +
+  Instigador + Bonus de afinidad + Poder latente + Bonus ataque): pasar del 100 %
+  penaliza; Bonus críticos y Elemento/Estado crítico escalan con la afinidad real;
+  Ataque de elemento tiene rendimiento decreciente tras el nivel 3 (tope elemental).
+- Bonus salud pesa como lo que es en Iceborne; Bonus esprint entra en utilidad.
+- Artesanía no se valora si el filo ya está al máximo, y vale menos si ya eres morado.
+- Alatreon se asume en estado fuego (primera misión): arma de hielo + Ataque de hielo y
+  Elemento crítico con peso alto para el derribo elemental; explicación acorde.
+- Safi'jiiva/Kulve (cerco): Bonus rompe-partes, Mejora de balance y Bonus salud con peso
+  alto, porque las recompensas dependen de romper partes y se juega en grupo.
+- Zonas de golpe en estado normal (sin partes rotas/supercríticas) para el objetivo.
+- Explicación: elemento como lo muestra el juego, afinidad efectiva estimada, supuestos
+  («puedes forjar equipo de monstruos desbloqueados; marca los no cazados», «solo adornos
+  que tienes», «primera cacería sin equipo de este monstruo»).
+
+**Verificación** (`tests/`, `scripts/`)
+- `tests/test_progression.py`: 7 tests de regresión por etapa (ver §4).
+- `scripts/evaluate_builds.py`: casos fijos reproducibles con expectativas; código de
+  salida 1 si algo falla. Sin descargas: usa la SQLite incluida.
+- Builds precalculadas de la SQLite recalculadas con el optimizador nuevo
+  (`python -m backend.pipeline --builds-only`, sin scrapers).
+
+## 4. Antes / después (medido con los casos de evaluación)
+
+| Caso | Antes | Después |
+|---|---|---|
+| Escalón RM 1, espadas dobles | Drachen + Nergigante γ, adornos rareza 10 | Hachas de Beo I + armadura de historia, Bonus salud 3, adornos ≤ rareza 8 |
+| Escalón RM 24, espadas dobles | Locura Alatreon + Escadora/Brachydios Colérico + γ+ Velkhana | Bergel Vetra + set mixto forjable al llegar, Bonus salud 3, afinidad efectiva 100 % |
+| Safi'jiiva RM 45 (tu caso, con tus restricciones) | Locura Alatreon + Escadora, combinados nivel 4 ilimitados, sin Bonus rompe-partes | Rendición duradera (draco 510) + Bonus rompe-partes 3, Bonus salud 3, Ataque de draco 6, solo adornos de tu inventario supuesto |
+| Alatreon RM 45 primera vez | Bergel Vetra, Ataque de hielo **0**, «débil a Fuego» | Bergel Vetra, Ataque de hielo **6**, Elemento crítico, explicación de estado fuego |
+| Fatalis RM 100 primera vez | Armadura de Fatalis para cazar a Fatalis | Sin equipo de Fatalis (Locura Alatreon + Brachydios Colérico/Escadora) |
+| Elemento en UI | «36 de Hielo» | «360 de Hielo» |
+
+Nota sobre tu caso: el inventario usado en la evaluación es el que consta (sin combinados
+de nivel 4, una Joya de destrucción 2) más un básico supuesto (experto/ataque/salud/draco
+de nivel 1 y una ablandadora 2). Con solo la Joya de destrucción 2 como adorno, la API
+también responde (Bergel Vetra en ese caso): pruébalo con
+`/api/hunt/64?rank=master&weapon=dual-blades&hr=45&first=1&missing=67,66,65,32&owned_decos=2077:1`.
+
+La build recomendada no es tu set actual Káiser/Velkhana porque el optimizador asume que
+puedes forjar cualquier equipo de monstruos ya cazados. Esa es la siguiente frontera (§5.1).
+
+## 5. Siguientes pasos, por impacto
+
+1. **Inventario completo del jugador** (armas/armaduras poseídas, no solo adornos y
+   monstruos cazados) + selector de adornos en la UI que genere `owned_decos`. Es lo que
+   convierte «la mejor build del rango» en «la mejor build que puedes montar hoy», y es
+   el caso de uso que un reclutador de IA va a entender en 30 segundos.
+2. **Modelo de daño por clase más fiel:** valores de movimiento por combo, filo real con
+   Artesanía/Toque del maestro (duración del color), aumentos y despertares de Safi'jiiva
+   como perfiles estándar, y elementales con tope según arma. Hoy es un modelo medio
+   razonable, no un simulador.
+3. **Evaluación contra builds conocidas:** dataset dorado de builds meta por etapa
+   (progresión y endgame) y métrica de acuerdo (¿la recomendación está en el top-k o a
+   ≤X % del daño de la referencia?). Esto es lo que separa «optimizador» de «proyecto de
+   IA evaluado» en un currículum.
+4. **Datos de disponibilidad por pieza** en el pipeline (no parches en `optimizer.py`):
+   requisito de monstruo para Kulve/Safi, RM 100 para γ+, eventos/festivales marcados
+   como tales. Los parches actuales están comentados como tales.
+5. **Rise/Wilds con el mismo rigor:** los mecanismos nuevos (primera cacería, adornos
+   poseídos, afinidad) aplican, pero los escalones y especiales de Sunbreak/Wilds no se
+   han auditado caso a caso como Iceborne.
+6. **Presentación para currículum:** README con el problema, la evaluación antes/después
+   de este informe y una demo desplegada. El caso «RM 45 sin combinados de nivel 4 contra
+   Safi'jiiva» es tu mejor historia de producto: restricción real, recomendación montable.
+
+## 6. Cómo verificar
+
+```bash
+python -m venv .venv && .venv\Scripts\activate   # Windows
+pip install -r requirements.txt
+python -m unittest discover -s tests -v          # 12 tests de progresión y regresión Safi
+python scripts/evaluate_builds.py                # casos fijos antes/después
+python -m backend.app                            # http://127.0.0.1:8000
+```
+
+El ZIP mejorado incluye la SQLite (necesaria para ejecutar sin descargar datos; sin ella
+habría que correr el pipeline completo con scrapers, ~8 min y dependencia de webs
+externas). No incluye `.env`, `__pycache__`, imágenes ni caché: las imágenes se sirven
+desde las URLs remotas o se regeneran con `python -m backend.pipeline --images`.
+
+## 7. Corrección tras la captura de Javier (2026-12-13, Safi'jiiva RM 45)
+
+Javier probó la versión anterior en cacería contra Safi'jiiva (espadas dobles, RM 45)
+y preguntó «¿qué es esto?»: Bergel Vetra con set mixto sin Toque del maestro ni
+Elemento crítico, Bonus rompe-partes 2, Instigador 5 y varios combinados de nivel 4.
+Además, sin descartar nada a mano le recomendaba **Locura Alatreon**: tuvo que excluir
+uno a uno Alatreon, Brachydios Colérico, Kulve Taroth, Rajang Rabioso y Tigrex Pardo.
+Tenía razón en extrañarse. Diagnóstico ejecutando el código:
+
+1. **Supuesto por defecto invertido.** En cacería se asumía cazado todo lo desbloqueado
+   por rango. Ahora, con rango indicado, los especiales de la etapa (Safi'jiiva,
+   Alatreon, Brachydios Colérico, Rajang Rabioso, Kulve Taroth, Tigrex Pardo, Fatalis)
+   se dan por **no cazados** y el objetivo por primera cacería (`first=1` por defecto
+   en API). El jugador marca los que **sí** ha derrotado en el nuevo panel
+   **«Mi progreso»** (casillas con buscador, botones «Marcar historia», «Ningún
+   especial» y «Todos», persistencia en `localStorage`), que alimenta cacería y builds
+   por etapa vía `?hunted=ids`. `missing=` sigue valiendo como exclusión manual.
+   La explicación de cada build dice qué se asume no cazado.
+2. **Hielo vs draco contra Safi'jiiva.** Sus zonas elementales son idénticas para
+   hielo y draco (25 en cabeza, 20 en patas delanteras/cola): no hay ventaja de
+   elemento, gana el arma con mejores estadísticas (Bergel Vetra: 378/15 %/360 hielo
+   y filo morado frente a Sendero de muerte: 336/20 %/300 draco y filo blanco).
+   El sello de anciano de las armas de draco, que drena la energía de Safi'jiiva, no
+   estaba en los datos ni en el modelo: ahora suma un 5 % de valor objetivo en el
+   cerco, pero no compensa la diferencia de estadísticas. Conclusión honesta: Bergel
+   Vetra es mejor arma contra Safi'jiiva que Sendero de muerte; lo que estaba mal era
+   la armadura y los adornos, no el elemento.
+3. **Elemento crítico y Toque del maestro infravalorados y podados.** Elemento
+   crítico valía ~2,4 puntos con peso plano; en realidad es +35 % de daño elemental
+   en críticos (≈12 % de daño total con peso elemental 0,36 y afinidad 95 %). Ahora
+   se calcula así (Verdadero: +55 %). El filo se valoraba solo por color máximo como
+   si durara siempre: ahora `weapon_power` promedia el filo en un tramo de cacería
+   (350 golpes en espadas dobles) y Toque del maestro vale la pérdida de filo que
+   evita, escalada por afinidad. Y el beam search podaba Káiser/Velkhana antes de
+   completar los umbrales (3/2 piezas): se añadió valor potencial parcial, diversidad
+   por firma de bonificaciones, semillas de búsqueda por pareja de bonificaciones
+   valiosas y candidatas garantizadas de esos sets. Detalle fino: la penalización por
+   suelos (punto 4) también podaba la ruta en estados parciales; en el haz no se
+   aplica hasta tener armadura+amuleto.
+4. **Suelos duros.** Bonus salud 3 es obligatorio en Iceborne RM y, en cerco
+   (Safi'jiiva/Kulve), Bonus rompe-partes 3 + Mejora de balance 1 también: faltar a
+   ellos penaliza fuerte en el valor, con candidatas garantizadas (piezas y amuletos
+   con esas habilidades) para poder cumplirlos incluso con inventario mínimo.
+5. **Adornos realistas sin inventario.** A RM 45 ya no se asumen combinados de nivel 4
+   ilimitados: máximo 3 combinados (4 adornos de nivel 4 en total), sin repetir el
+   mismo, y la explicación lo declara. Con `owned_decos` manda el inventario real
+   (probado con solo una Joya de destrucción 2: sigue dando Bonus salud 3).
+6. **Instigador y Bonus de afinidad sobrevalorados.** Instigador se valora con
+   uptime 0,7 (en el cerco no siempre está enfurecido) en valor y afinidad; Bonus de
+   afinidad no rinde con espadas dobles/arco (stamina drenada) y ya no se recomienda
+   con esas clases; Bonus ataque tiene rendimientos decrecientes tras el nivel 4.
+
+Resultado para el caso de la captura (Safi'jiiva, espadas dobles, RM 45, por defecto
+sin descartar nada): **Bergel Vetra + 3 piezas Káiser + 2 Velkhana (Toque del maestro
++ Elemento crítico), Cigua de troceo III, Bonus salud 3, Bonus rompe-partes 3,
+Mejora de balance 1, Bonus punto débil 3, afinidad efectiva ~94 %**, con adornos
+dentro del supuesto realista declarado. En el propio modelo puntúa por encima del
+set real de Javier (Káiser/Velkhana + Sendero de muerte ≈ 30,7) y del set mixto de
+la captura. Alatreon sigue saliendo con hielo y Ataque de hielo 6.
+
+Verificación: 12 tests (`tests/test_progression.py`, incluidos 5 de regresión de la
+captura y del defecto Alatreon) y `scripts/evaluate_builds.py` con el caso por
+defecto añadido. Pendiente: regenerar las builds precalculadas con `--builds-only` (ahora en paralelo, `MH_BUILD_WORKERS`); la SQLite incluida es la anterior, pero cacería y builds con perfil se recalculan al momento con el optimizador nuevo. El recálculo completo tarda ~15 min en esta máquina y se dejó como siguiente paso para no retrasar la entrega.
+
+### Cómo se usa «Mi progreso»
+
+En la barra superior, **Mi progreso** → elige juego → marca con casillas los
+monstruos que ya has derrotado (buscador incluido; los especiales van primero y
+marcados como «Especial»). Botones rápidos: «Marcar historia (sin especiales)»,
+«Ningún especial» y «Todos». Se guarda en el navegador (`localStorage`, clave
+`hunted:<juego>`) y se aplica por defecto en cacería y en builds por etapa. En la
+vista de cacería puedes ajustar puntualmente con las fichas del panel: pulsa un
+especial asumido no cazado para desbloquearlo, o uno cazado para volver a excluirlo.
+
+### Corrección posterior: pieza γ de rango alto y permutaciones Káiser/Velkhana
+
+Con el parche aplicado, Safi RM 45 daba Bergel Vetra + Corona Káiser β+ +
+**Cota de Káiser γ** (rareza 8, DEF 92, rango alto/archicurtida) + Brazales
+Káiser α+ + Faja/Grebas escarcha α+. El conjunto y los suelos ya eran correctos,
+pero la defensa apenas se valora y la pieza γ colaba por sus habilidades.
+
+- **Rareza mínima en Rango Maestro (todos los juegos):** si la expansión MR está
+  incluida y el escalón alcanza su rareza mínima, la armadura candidata debe ser
+  de esa rareza o superior (World/Iceborne ≥9, Rise/Sunbreak ≥8), salvo que en
+  algún hueco no quede ninguna pieza moderna. Nada de piezas de rango bajo/alto
+  en builds de rango maestro.
+- **Permutaciones de bonificaciones enumeradas de verdad:** las semillas por
+  pareja de bonificaciones valiosas ahora enumeran todas las asignaciones de
+  huecos y variantes α+/β+ que activan ambas (p. ej. las 320 combinaciones
+  3 Káiser + 2 Velkhana), en vez de confiar en que el haz las encuentre. Hizo
+  falta además: ampliar las parejas consideradas (Toque del maestro quedaba
+  fuera del top-5 por bonificaciones duplicadas de Elemento crítico), no
+  penalizar los suelos antes de rellenar adornos, conservar los adornos básicos
+  de una habilidad en el recorte de adornos útiles (Joya del experto 1 quedaba
+  fuera y los huecos de nivel 1 de las piezas β+ no rendían) y que los suelos
+  sean duros en la elección final si algún finalista los cumple.
+- **Nota de debilidad con empate:** si varios elementos empatan a estrellas
+  (Safi'jiiva: todos ★★) ya no se afirma una «mayor debilidad»; se dice que
+  están parejas y que el elemento se elige por daño total del arma.
+
+Resultado Safi RM 45 espadas dobles por defecto: **Bergel Vetra + Yelmo de
+escarcha α+ + Cota de Káiser β+ + Brazales de Káiser α+ + Faja escarcha α+ +
+Grebas de Káiser β+ + Cigua maestra IV** (Toque del maestro + Elemento
+crítico; Bonus punto débil 3, Bonus rompe-partes 3, Bonus salud 3, Ataque de
+hielo 3, Bonus afinidad 4, Poder latente 3, afinidad efectiva 100 %). Frente a
+la combinación actual de Javier (corona/brazales/faja Káiser β+ + cota/grebas
+Velkhana β+), gana por Punto débil 3 inherente (brazales α+), afinidad 100 %
+con Poder latente 3 y Protección divina 2 + Coalescencia 2 del yelmo α+, a
+cambio de Ataque de hielo 3 en vez de 5; misma defensa total (966). Test de
+regresión nuevo: sin piezas de rareza <9 ni γ de rango alto, manteniendo
+Toque del maestro + Elemento crítico, Bonus salud 3 y rompe-partes 3.
+
+## Corrección posterior 2: Kulve Taroth en Rango Maestro y Barioth Cynodon
+
+- **Kulve Taroth**: la fuente solo traía rango alto (el cerco, donde salen las
+  Kjárr), así que un jugador RM quedaba limitado a equipo de rango alto. Se
+  añade el rango maestro (misión de evento «Eterna codicia», se abate) en
+  datos/API/UI (`EXTRA_RANKS` en `backend/hunt.py`); si el jugador tiene RM
+  guardado, la pestaña por defecto es Rango Maestro, y la explicación distingue
+  cerco HR de evento RM. Resultado RM 45 espadas dobles: Bergel Vetra + Yelmo
+  de escarcha α+ / Cota de Káiser β+ / Brazales de Káiser α+ / Faja escarcha
+  β+ / Grebas de Káiser β+ + Cigua helada V, con Elemento crítico + Toque del
+  maestro, Ataque de hielo 5, Bonus rompe-partes 3, Bonus salud 3 y afinidad
+  efectiva 98%. Todo rareza ≥ 9.
+- **Barioth Cynodon** (Frostfang): débil a Fuego ★★★ (zonas elementales
+  35/20/15 en garras/cabeza/punta de cola) y Rayo ★★ (25/15/10). Cuernos de
+  Kirin (rayo 450) solo rendía un 2% más de potencia de arma que Rebanadoras
+  Anja II (fuego 360) en el modelo (25,6 frente a 25,0); el «17% más daño
+  total» salía de compararlo con una build de fuego peor armada, con piezas de
+  rango alto coladas (Cota Rathalos β rareza 6, Faja Káiser γ rareza 8, Grebas
+  Rey celestial α rareza 7). Al excluir armadura de rango alto en RM y dar
+  preferencia de selección al elemento ★★★ en espadas dobles/arco (otro
+  elemento solo gana si supera un 8% de daño total), la recomendación RM 45 es
+  Rebanadoras Anja II con Corona de Káiser α+ / Cota de Káiser β+ / Brazales
+  de Káiser α+ / Faja escarcha β+ / Grebas escarcha β+ + Cigua maestra IV:
+  Elemento crítico + Toque del maestro, Bonus afinidad 7, Bonus punto débil 3,
+  Bonus salud 3, afinidad efectiva 98%, todo rareza 12.
+- Tests de regresión nuevos: Kulve RM 45 (equipo rareza ≥ 9, rompe-partes 3,
+  salud 3, nota «Eterna codicia») y Barioth Cynodon RM 45 (arma de fuego, sin
+  armadura de rango alto, Bonus salud 3).
+
+## Corrección posterior 3: fases de Kulve Taroth (rayo con manto, hielo sin manto)
+
+- Javier: cubierta de oro, Kulve es débil a rayo; desprendido el manto, a hielo.
+  La fuente mezcla ambas fases (debilidad hielo ★★★, rayo sin estrellas) y la
+  build solo recomendaba hielo sin avisar de la fase dorada.
+- Ahora cada fase se calcula con sus zonas de golpe (con manto/oro fundido:
+  rayo 25-50, hielo 0; partes expuestas: hielo 30-50, rayo 0) y elemento
+  forzado en el optimizador (`element=`). La build principal es la fase sin
+  manto; el panel «Fases de Kulve Taroth» muestra la mejor arma y cigua de
+  cada fase, si la armadura coincide (basta cambiar arma y cigua en el
+  campamento) o el conjunto completo por fase. Vale para el cerco de Rango
+  Alto y para el evento RM «Eterna codicia».
+- Notas: fase dorada = rayo, ablandar pecho/patas delanteras y romper el
+  manto; sin manto = hielo a cabeza/cuernos. Si solo se lleva un arma, la de
+  hielo (decide cuernos y abatirla en RM; el rayo solo acelera el manto).
+- Resultado RM 45 espadas dobles: fase dorada Cuernos de Kirin (rayo 450) +
+  Cigua electro V; sin manto Bergel Vetra (hielo 360) + Cigua helada V, ambas
+  con Toque del maestro + Elemento crítico y rompe-partes 3. En cerco HR:
+  Monarcas (rayo) y Dagas Heladas II (hielo).
+- Test de regresión ampliado: la explicación menciona «rayo con el manto
+  dorado» e «hielo sin el manto» en RM y HR, y cada fase trae arma de su
+  elemento. 15 tests OK.
+
+## Mejora de fiabilidad (2026-12-14): defensas por monstruo, inventario y matriz
+
+Javier pidió dejarlo «súper fiable». Cuatro bloques, verificados uno a uno:
+
+### 1. Resistencias de estado y defensivas por monstruo
+
+- **Dato corregido**: la fuente dejaba a Brachydios Colérico solo con «roar»
+  (su amenaza definitoria es la plaga explosiva) y a Safi'jiiva sin plaga de
+  fuego; también faltaban efluvio en Vaal Hazak/Espóreo y reducción de defensa
+  en Glavenus Acídico. Correcciones al leer en `backend/monster_threats.py`
+  (`threats_for`), sin regenerar la BD.
+- **Suelos defensivos** (`defense_plan` en `backend/hunt.py`): en Rango
+  Alto/Maestro, Antinitro 3 contra plaga explosiva, Antiveneno 3,
+  Antiparálisis 3, Antisueño 3, Antiaturdimiento 3, Experto en efluvio 3,
+  Anti reducción de defensa 3 y Anti sangrado 2; suelos específicos Anti
+  fuego 3 contra Kulve Taroth y Fatalis, Antidraco 3 contra Alatreon (con
+  20+ de resistencia no entra la plaga de dragón que anula el elemento) y
+  Antirrayo 3 contra Rajang/Rajang Furioso (Antiaturdimiento valorado: exigir
+  ambos suelos rompía el combo Káiser/Velkhana a RM 45, y en el juego se
+  elige uno). Las demás plagas elementales y rugido/viento/temblores se
+  valoran sin suelo. En Rango Bajo no hay suelos defensivos (huecos escasos,
+  se cura con objetos) y una habilidad que no existe en el juego (Anti
+  sangrado en Rise) nunca se exige como suelo imposible.
+- **Jerarquía de suelos**: núcleo (Bonus salud 3, rompe-partes 3, Mejora de
+  balance 1; penalización 14/nivel) por encima de defensa (8/nivel), con
+  factibilidad por capas en el optimizador: la defensa nunca se paga con
+  Bonus salud. Si con el inventario indicado un suelo no cabe, la explicación
+  lo avisa («Suelo no cumplido ⚠») y da el plan B con objetos.
+- **Explicación**: cada suelo aparece en las notas con su porqué («Defensa:
+  Anti nitro 3/3 — inmune a la plaga explosiva…»).
+- De paso: el relleno de adornos va de hueco pequeño a grande (antes una
+  Joya de fuerza 1 acababa en un hueco de nivel 3 y los Antinitro podían
+  quemar huecos de nivel 4), los adornos raros de nivel 1-2 sin inventario
+  tienen copias limitadas por rareza, y la armadura de rango bajo tampoco
+  cuela ya en Rango Alto (Wilds no tiene Rango Maestro).
+- Ejemplo Brachydios Colérico RM 45 espadas dobles por defecto: Bergel
+  Vetra + Corona/Cota/Brazales Káiser (α+/β+/β+) + Faja/Grebas escarcha
+  (α+/β+) + Cigua provecho II. Toque del maestro + Elemento crítico, Bonus
+  punto débil 3, **Anti nitro 3**, Bonus salud 3, Instigador 2, Ataque de
+  hielo 2, afinidad efectiva 100 %, todo rareza 12, sin equipo de especiales
+  no cazados. Rajang Furioso: Antirrayo 3 manteniendo Káiser/Velkhana.
+  Alatreon: Antidraco 3 + Ataque de hielo 5. Kulve: Anti fuego 3 +
+  rompe-partes 3 con sus fases rayo/hielo.
+
+### 2. Inventario de adornos en la interfaz
+
+- Nueva pestaña **«Mis adornos»** (`#/inventario/<juego>`): buscador por
+  adorno/habilidad, filtro por nivel de hueco, cantidades con +/− o número,
+  «Solo los que tengo», y botones en bloque **Común** (adornos básicos de
+  nivel 1-2: 3 copias de nivel 1, 2 de nivel 2), **Ninguno** y **Limpiar**.
+  Persistente en el navegador por juego (`decos:<juego>`), como «Mi progreso».
+- Con el inventario activo, cacería y builds por etapa envían
+  `owned_decos=id:cantidad` (o `owned_decos=none` si está vacío, distinto de
+  sin restricción) y la build solo usa adornos que el jugador tiene, sin
+  repetir copias que no posee. Panel resumen con interruptor en ambas vistas.
+
+### 3. Batería de fiabilidad
+
+- Nuevo `scripts/reliability_matrix.py`: 90 builds (World/Rise/Wilds ×
+  monstruos × armas × etapas, casos con inventario y builds por etapa)
+  comprobando invariantes: sin equipo de especiales no cazados ni del propio
+  monstruo en primera cacería, sin armadura de rango inferior en RA/RM,
+  suelos cumplidos o aviso explícito, elemento ★★★ en espadas dobles/arco,
+  afinidad no disparada, adornos dentro del inventario/supuesto declarado y
+  explicación coherente.
+- Primera pasada: 8 fallos. Dos eran de la propia matriz (tope de combinados
+  a RM 100). Seis de elemento resultaron ser armas ★★★ genuinamente peores
+  que la elegida (p. ej. Cuchillas Jyura de agua contra Bergel Vetra frente
+  a Odogaron Ébano: −27 % de potencia; sin Alatreon cazado no hay draco
+  bueno contra Fatalis; en Rango Bajo/Alto las armas defensivas de nitro
+  dominan). Las estrellas son relativas: el invariante final es que el
+  elemento ★★★ gana salvo ventaja real >8 % **y** explicación explícita; la
+  matriz lo deja como aviso con el porcentaje. Sí se corrigió que con arma de
+  estado la explicación escondía la debilidad ★★★ tras «estado eficaz», y
+  que en Kulve la explicación perdía el plan defensivo (objetivo de fase).
+- Casos dorados nuevos en la suite: Brachydios Colérico (Antinitro 3),
+  Rajang Furioso (Antirrayo 3 sin perder bonus), Alatreon (Antidraco 3),
+  Kulve (Anti fuego 3), inventario ninguno, y tests unitarios del plan
+  defensivo. `scripts/evaluate_builds.py` incluye los cuatro casos defensivos.
+
+### 4. Builds por etapas precalculadas
+
+- Regeneradas con `python -m backend.pipeline --builds-only`: 616 builds
+  (World 182 en 1310 s, Rise 280 en 301 s, Wilds 154 en 454 s) con el
+  optimizador nuevo. La vista de builds indica si son precalculadas o
+  recalculadas al momento con el perfil (progreso/inventario). La BD
+  regenerada va incluida en el parche (`data/mh_builder.sqlite3`); las
+  imágenes locales del jugador no se tocan.
+
+### Verificación (2026-12-14)
+
+- Tests: **23 OK** en 122 s (`python -m unittest discover -s tests`).
+- Evaluación: `scripts/evaluate_builds.py` **RESULTADO: OK**.
+- Matriz: **90 builds, 0 fallos, 10 avisos** en 553 s. Avisos: 6 de elemento
+  ★★★ superado por ventaja real explicada (19-67 %), 2 de afinidad estimada
+  105 % y 2 de suelo defensivo no cumplido con inventario restringido,
+  avisados en la explicación con plan B.
+- JS comprobado con `node --check` y API probada por HTTP (amenazas
+  corregidas visibles en `/api/monsters`). Sin prueba visual en navegador de
+  «Mis adornos»: queda que Javier lo abra y marque sus adornos reales.
+
+## Corrección posterior 4: detalles de Javier al probar el parche (2026-12-14)
+
+1. **Permutación Káiser/Velkhana justificada.** Cuando la build es 3 Káiser +
+   2 Velkhana y no es la combinación clásica (corona/brazales/faja Káiser β+ +
+   cota/grebas Velkhana β+), las notas dicen qué gana y qué pierde de serie,
+   huecos y defensa frente a la clásica, y que si ya la tiene forjada la
+   diferencia es pequeña. Contra Kulve gana p. ej. Protección divina 2,
+   Bonus punto débil +1 y Mejora de balance 1; pierde Bonus afinidad 2 y dos
+   huecos de nivel 4.
+2. **Sin muro de chips.** En la vista de build, «Mi progreso» ya no lista
+   todos los monstruos cazados con ✓ (redundante con su pestaña): solo los
+   especiales no cazados desbloqueables, exclusiones manuales, el recuento
+   de cazados y enlace a «Mi progreso». Los monstruos del equipo recomendado
+   siguen en «¿Has cazado a estos monstruos?».
+3. **Alatreon, dos variantes.** Panel «Variantes de Alatreon según la misión»:
+   empieza en fuego (misión especial) → hielo, build principal; empieza en
+   hielo (misión de evento) → fuego (a RM 45: Reinos ardientes + Cigua
+   llamas V). Cada variante se calcula con sus zonas de golpe y elemento
+   forzado, como las fases de Kulve.
+4. **Panel «Cómo conseguir estas joyas».** Para cada adorno recomendado
+   combinado de nivel 4 o raro (sin inventario activo): «Desciende la furia
+   del trueno» a RM <100, «Día de ruina» a RM 100, Máquina de vapor en
+   festival (vales de fusión) y fundición con la anciana, sin prometer el
+   drop concreto.
+5. **Joyas dobles etiquetadas.** Toda combinada muestra sus dos habilidades:
+   «Joya de protección/ablandadora 4 · Bonus punto débil 1 + Protección
+   divina 1» (campo `label` en la API).
+6. **Barioth Cynodon, Anja vs Glavenus.** La explicación compara con números:
+   Rebanadoras Anja II potencia 25,0 frente a Llamas devastadoras II
+   (Glavenus) 21,3 (+17 %); el −20 % de afinidad se compensa con Bonus
+   afinidad 7 y la build llega al 100 % efectivo. Protección divina **no**
+   se impone como suelo (rompería suelos de daño/defensa), pero si cae a 0
+   en RM la explicación dice el trueque y cómo meterla.
+7. **«Por qué esta arma» y sello de ancianos.** Panel en cada build de
+   cacería comparando la elegida con 2-3 alternativas (mejor de cada
+   elemento candidato; contra Safi/ancianos con aura, la mejor con sello de
+   ancianos disponible) con daño efectivo estimado, elemento, afinidad,
+   filo y sello. El sello se valora en el modelo: +5 % contra Safi'jiiva
+   (drena su energía en el cerco) y +3 % contra ancianos con aura (la
+   suprime); la fuente no trae el nivel de sello por arma, se asume presente
+   en armas de draco. Contra Safi a RM 45: Bergel Vetra 24,2 frente a
+   Soberbia Estigia 18,8 (−22 %) ya con el sello valorado.
+8. **Panel «Mantos».** Dos mantos recomendados por monstruo y etapa (solo
+   World), con porqué y desbloqueo en español de España: temporal + ignífugo
+   contra Safi/Kulve, temporal + antidraco contra Alatreon, temporal +
+   repelerrayos contra Rajang furioso, firmeza si hay rugidos/viento/temblores
+   o cerco, evasión para armas ágiles. En RM se recomiendan las versiones
+   base alcanzables (las «+» son de RM alto, p. ej. temporal+ a RM 150); si
+   el ideal exige más rango del indicado, se dice y se da alternativa.
+
+### Verificación (corrección posterior 4)
+
+- Suite completa: **28 tests OK** antes del panel de mantos; con él, 29 tests
+  en total y los 6 de `JavierDetallesTest` en verde (Alatreon hielo, joyas
+  dobles + farmeo, permutación, Safi con sello, mantos Safi RM 45, Anja vs
+  Glavenus). JS con `node --check`.
+
+## Corrección posterior 5 (14-12, tanda de capturas de Javier)
+
+### 1. Datos: la escala de elemento, auditada entera
+
+Sables caballa cuchillo+ salía «Agua 39» en el Arsenal y en el juego es
+390; en la build, Bergel Vetra sí salía «Hielo 360». Diagnóstico tras auditar
+las 8.685 armas y 3.900 piezas de los tres juegos:
+
+- **La BD estaba bien**: guarda el elemento en valor real (39), que es el que
+  usa el modelo de daño. World y Wilds lo muestran en pantalla ×10 (390,
+  700); Rise muestra el real (70).
+- **El fallo era de presentación, en tres sitios**: el Arsenal (`/api/weapons`)
+  no recibía el valor de pantalla y enseñaba el real en todas las rarezas
+  (Sendero de muerte «Dragón 30», Rendición duradera «51», Cuernos de Kirin
+  «Rayo 45»); Wilds no multiplicaba en ninguna vista (Freezer Speartuna
+  «Hielo 70» en vez de 700); y las alternativas de cacería multiplicaban ×10
+  también en Rise, donde no toca.
+- **Unificación**: escala central en `meta.ELEMENT_DISPLAY_FACTOR`
+  (world ×10, wilds ×10, rise ×1) y `meta.element_display()` usado en
+  Arsenal, build, alternativas y notas. Scrapers comentados con la escala de
+  cada fuente.
+- **Elemento oculto**: se muestra entre paréntesis (Zireael+ draco (300),
+  flag `element_hidden`, 778 armas de World). Suzuka Takamaru (rayo 60) y
+  Fatalis Dual Blades (draco 60) son elemento **activo** bajo, no oculto,
+  verificado contra la wiki: sin paréntesis, pero ya como 60 y no como 6.
+- **Auditoría permanente** (`backend/data_audit.py`): rangos plausibles por
+  juego de elemento real, ataque raw, afinidad, huecos, filo, defensa,
+  resistencias y niveles de habilidad, más casos conocidos (caballa 390,
+  Bergel 360, Sendero 300, Freezer Speartuna 700 en Wilds / 70 en Rise).
+  Resultado sobre la BD actual: **0 problemas**. El pipeline la ejecuta antes
+  de calcular builds y se para si una fuente cambia de escala. Como los
+  valores guardados eran correctos, el optimizador no estaba usando armas
+  /10: ninguna recomendación cambia por esto; las builds precalculadas se
+  regeneran solo para que el JSON guardado lleve la escala de pantalla
+  corregida (Wilds).
+
+### 2. Alternativas clicables
+
+En «Por qué esta arma», cada alternativa tiene botón «Usar esta arma y
+recalcular la build»: armadura, joyas y cigua se recalculan alrededor del
+arma fijada (`weapon_id` en la API), queda marcada «fijada por ti», la
+comparación sigue visible y hay botón para volver a la recomendada. Si el
+arma no es alcanzable en la etapa, no se sustituye en silencio.
+
+### 3. Alternativas solo de debilidades
+
+La comparación solo muestra variantes de los elementos a los que el monstruo
+es débil (★★ o más), la mejor con sello de ancianos contra Safi/ancianos con
+aura y la alternativa que el jugador podría estar usando. Barioth Cynodon:
+fuego y rayo, nada de hielo/draco. Contra Anjanath (agua ★★★) aparecen la
+mejor de agua (Cuchillas Jyura II, 30,3) **y** la de mayor agua (Sables
+caballa cuchillo+, Agua 390, 27,4, −30 %): Bergel Vetra sigue ganando
+(39,2) pese a hielo ★★ porque su ataque/filo/afinidad compensan, y la
+explicación lo dice con la debilidad ★★★ por delante.
+
+### 4. Panel derecho acogedor
+
+Resumen de 3-4 líneas arriba (arma, bonus de set, habilidades clave,
+mantos) y el detalle en secciones plegables: fases y «Por qué esta arma»
+abiertas; mantos, joyas, notas, habilidades y otras armas a un clic.
+
+### 5. Joyas por bloques de misión
+
+«Cómo conseguir estas joyas» agrupa por fuente con todas las joyas de la
+build (niveles 1 a 4 y copias): joyas selladas («Desciende la furia del
+trueno» / «Día de ruina»), vales de fusión de la Máquina de vapor en
+festival y fundición con la anciana, cada texto una sola vez.
+
+### Verificación (corrección posterior 5)
+
+- Auditoría de datos: 8.685 armas y 3.900 piezas, **0 problemas**; casos
+  conocidos de escala en verde (caballa 390, Bergel 360, Sendero 300,
+  Freezer Speartuna 700 Wilds / 70 Rise, Zireael+ oculto (300), Suzuka y
+  Fatalis activos a 60).
+- Builds precalculadas regeneradas con `--builds-only` (616: World 182,
+  Rise 280, Wilds 154) tras la auditoría del pipeline.
+- Suite completa: **36 tests OK** (incluye 7 nuevos de datos/alternativas/
+  arma fijada). Matriz de fiabilidad: **90 builds, 0 fallos, 9 avisos**
+  explicados. `node --check` del frontend OK.
+- Sin prueba visual en navegador del panel plegable ni del clic de
+  alternativa: que Javier lo pruebe pinchando la de sello contra Safi.
+
+## Corrección posterior 6 (buscador de armas y «Mi equipo actual»)
+
+### 1. Buscador de armas sin saber el nombre
+
+En la vista de cacería, sección «Buscar otra arma»: todas las armas de la
+clase en la etapa actual (266 espadas dobles a RM 45), ordenadas por daño
+estimado contra el monstruo objetivo, con icono, ataque, elemento/estado
+en escala de pantalla, afinidad, filo, huecos y rareza. Se busca por
+monstruo del que procede («Odogaron», «Ébano» sin acento también vale),
+por elemento o por nombre en español e inglés, con filtros rápidos de
+elemento/estado, sello de ancianos y «solo forjables con mi progreso».
+Con dos clics se fijan «las de Odogaron Ébano» (Sendero de muerte) sin
+saber su nombre: la build se recalcula entera alrededor del arma, marcada
+«fijada por ti», con botón para volver a la recomendada. Si el arma exige
+un monstruo no cazado según «Mi progreso» (p. ej. Locura Alatreon), el
+buscador avisa y la build lo deja claro en las notas, pero permite fijarla
+igualmente: la elección explícita manda sobre la disponibilidad y nunca
+se sustituye en silencio. La comparación de «Por qué esta arma» incluye
+el arma fijada aunque no esté entre las alcanzables.
+
+### 2. «Mi equipo actual» comparado con la recomendada
+
+Panel en la vista de cacería, persistente por juego en el navegador:
+arma, casco/peto/brazales/faja/grebas y cigua, cada uno con selector
+buscable por monstruo de origen, habilidad o nombre, y joyas por hueco
+(buscador con filtro «solo de mi inventario» si está activo). Botón
+«Cargar mi set Káiser/Velkhana β+» que carga Sendero de muerte +
+corona/brazales/faja Káiser β+ + cota/grebas Velkhana β+ + Cigua salud III
+en un clic; luego solo hay que engarzar sus joyas.
+
+La comparación contra la build recomendada para el monstruo objetivo da:
+daño estimado de ambos (con las joyas indicadas), afinidad y defensa,
+suelos cumplidos o no (Bonus salud, Bonus rompe-partes y Mejora de
+balance en cercos, defensa por monstruo), avisos (p. ej. Ataque de draco 0
+con un arma de draco 300), habilidades que ganaría/perdería y lista de
+cambios ordenada por impacto: primero joyas y cigua sin forjar piezas
+(con hueco concreto y copias necesarias, respetando el inventario si está
+activo), luego arma y piezas a forjar.
+
+Ejemplo verificado, set de Javier contra Safi'jiiva RM 45 con una sola
+Joya de destrucción 2 engarzada: Bonus salud 3 ✓, Bonus rompe-partes 1/3
+⚠, Mejora de balance 0/1 ⚠, Ataque de draco 0 ⚠; daño estimado 22,8
+frente a 39,5 de la recomendada con solo esa joya indicada (sube al
+indicar el resto de sus joyas). Primeros cambios sugeridos: Joya de
+destrucción 2 ×2, Joya tenaz 3 y Joyas de draco 1 en huecos libres, y
+Cigua maestra IV, antes que forjar Bergel Vetra o piezas α+.
+
+### Verificación (corrección posterior 6)
+
+- 4 tests nuevos (`tests/test_buscador_y_equipo.py`): búsqueda por
+  «odogaron»/«ebano» encuentra Sendero de muerte (draco 300, sello,
+  forjable); lista ordenada por daño con Locura Alatreon marcada no
+  forjable y fijable con aviso; fijar Sendero de muerte contra Safi
+  RM 45 recalcula con Ataque de draco, Bonus rompe-partes 3 y Bonus
+  salud 3; comparación del set Káiser/Velkhana β+ detecta la falta de
+  rompe-partes/Ataque de draco y ordena joyas antes que forjar.
+- Endpoints probados por HTTP (`/api/hunt/{id}/weapons`,
+  `/api/hunt/{id}/equipment`, `POST /api/hunt/{id}/compare`).
+- Suite completa: **40 tests OK** (261 s). `node --check` del frontend OK.
+- Sin prueba visual en navegador del buscador ni del panel de equipo:
+  que Javier busque «Odogaron», fije Sendero de muerte y cargue su set
+  con el botón para confirmar que se ve bien.

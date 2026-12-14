@@ -1,0 +1,1397 @@
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=10";
+
+// ------------------------------------------------------------------ utilidades
+const $app = document.getElementById("app");
+const cache = new Map();
+
+async function api(path) {
+  if (cache.has(path)) return cache.get(path);
+  const p = fetch(path).then(async (r) => {
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Error ${r.status}`);
+    return r.json();
+  });
+  cache.set(path, p);
+  p.catch(() => cache.delete(path));
+  return p;
+}
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const nm = (o) => esc(o?.name_es || o?.name || "");
+const IMG_HOSTS = /^https:\/\/(assets\.mhw-db\.com|cdn\.kiranico\.net|mhwilds\.kiranico\.net)\//;
+const HEAVY = /^https:\/\/cdn\.kiranico\.net\/file\/kiranico\/mhworld-web\/images\/wp\/factory\//;
+const safeImg = (u) => {
+  if (typeof u !== "string") return null;
+  if (HEAVY.test(u)) return `/thumb?src=${encodeURIComponent(u)}`; // render 4K -> miniatura local
+  return IMG_HOSTS.test(u) || u.startsWith("/images/") || u.startsWith("/static/") ? u : null;
+};
+const img = (u, cls = "", alt = "") => {
+  const s = safeImg(u);
+  return s ? `<img src="${esc(s)}" class="${cls}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer">` : "";
+};
+const store = {
+  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin almacenamiento */ } },
+};
+const rc = (r) => `r${Math.max(1, Math.min(r || 1, 12))}`;
+
+const ELEMENTS = {
+  fire: ["Fuego", "var(--sharpness-red)"], water: ["Agua", "var(--sharpness-blue)"], thunder: ["Rayo", "var(--sharpness-yellow)"],
+  ice: ["Hielo", "var(--sharpness-white)"], dragon: ["Dragón", "var(--sharpness-purple)"], poison: ["Veneno", "var(--sharpness-purple)"],
+  paralysis: ["Parálisis", "var(--sharpness-yellow)"], sleep: ["Sueño", "var(--sharpness-blue)"], blast: ["Nitro", "var(--sharpness-orange)"],
+};
+const KIND_ES = { head: "Casco", chest: "Peto", arms: "Brazales", waist: "Faja", legs: "Grebas", weapon: "Arma" };
+const SHARP_ORDER = ["red", "orange", "yellow", "green", "blue", "white", "purple"];
+const JEWEL_COLORS = { violet: "var(--sharpness-purple)", purple: "var(--sharpness-purple)", red: "var(--sharpness-red)", orange: "var(--sharpness-orange)",
+  yellow: "var(--sharpness-yellow)", green: "var(--sharpness-green)", darkgreen: "var(--sharpness-green)", emerald: "var(--sharpness-green)",
+  blue: "var(--sharpness-blue)", darkblue: "var(--sharpness-blue)", lightblue: "var(--sharpness-blue)", white: "var(--sharpness-white)",
+  gray: "var(--sharpness-white)", grey: "var(--sharpness-white)", pink: "var(--sharpness-red)", rose: "var(--sharpness-red)",
+  lightbeige: "var(--sharpness-yellow)", beige: "var(--sharpness-yellow)", gold: "var(--sharpness-yellow)", lemon: "var(--sharpness-yellow)" };
+const jewelColor = (c) => JEWEL_COLORS[String(c || "").toLowerCase().replace(/[^a-z]/g, "")] || "var(--sharpness-blue)";
+
+function elem(e, v, hidden) {
+  if (!e || !v) return "";
+  const [es, col] = ELEMENTS[String(e).toLowerCase()] || [e, "var(--text)"];
+  return `<span class="stat">${esc(es)} <b style="color:${col}">${hidden ? "(" : ""}${esc(v)}${hidden ? ")" : ""}</b></span>`;
+}
+
+function sharpness(s) {
+  if (!s) return "";
+  const parts = SHARP_ORDER.filter((k) => s[k] > 0);
+  return `<div class="sharpness" title="Afilado">${parts.map((k) => `<i class="s-${k}" style="flex:${s[k]}"></i>`).join("")}</div>`;
+}
+
+// Huecos: rombos vacíos o engarzados (con el color del adorno).
+function slots(sizes, decos = []) {
+  if (!sizes?.length) return "";
+  const pool = [...decos];
+  return `<span class="slots">${sizes.map((lv) => {
+    const i = pool.findIndex((d) => d.size === lv);
+    const d = i >= 0 ? pool.splice(i, 1)[0] : null;
+    const filled = d && d.id;
+    const title = filled ? `${d.name_es || d.name} (${(d.skills || []).map((s) => `${s.name_es || s.name} +${s.level}`).join(", ")})` : `Hueco nivel ${lv} libre`;
+    return `<i class="slot lv${lv} ${filled ? "filled" : ""}" data-lv="${lv}" title="${esc(title)}" ${filled ? `style="--jewel:${jewelColor(d.color)}"` : ""}></i>`;
+  }).join("")}</span>`;
+}
+
+function fallbackIcon(type, kind) {
+  return type ? img(classIcon(type), "class-icon") : kind === "charm" ? CHARM_ICON : ARMOR_ICONS[kind] || JEWEL_ICON;
+}
+
+function iconFrame({ image, rarity, type, kind, size = "" }) {
+  const main = img(image);
+  const fb = `data-fb-type="${esc(type || "")}" data-fb-kind="${esc(kind || "")}"`;
+  return `<div class="icon-frame ${size} ${rc(rarity)}" ${fb}>${main || fallbackIcon(type, kind)}</div>`;
+}
+
+// Si una imagen falla al cargar, se sustituye por el icono de clase o la silueta de la pieza.
+document.addEventListener("error", (e) => {
+  const el = e.target;
+  if (!(el instanceof HTMLImageElement)) return;
+  const frame = el.closest(".icon-frame");
+  if (frame && !el.classList.contains("class-icon")) {
+    frame.innerHTML = fallbackIcon(frame.dataset.fbType, frame.dataset.fbKind);
+  } else if (el.closest(".poster-monster")) {
+    el.replaceWith(Object.assign(document.createElement("span"), { innerHTML: UNKNOWN_MONSTER }));
+  } else {
+    el.style.visibility = "hidden";
+  }
+}, true);
+
+const unlockTag = (o) => (o?.unlock_note ? `<span class="unlock-tag" title="${esc(o.unlock_note)}">${esc((o.unlock_note.match(/MR \d+/) || ["MR"])[0])}</span>` : "");
+const rarTag = (r) => `<span class="rar-tag ${rc(r)}">Rareza ${esc(r ?? "?")}</span>`;
+const loader = () => `<div class="loader"><i></i></div>`;
+const rule = () => `<div class="rule"><i></i></div>`;
+
+function crumbs(items) {
+  return `<nav class="crumbs">${items.map(([t, h], i) => (h ? `<a href="${h}">${esc(t)}</a>` : `<span>${esc(t)}</span>`) + (i < items.length - 1 ? "<span>›</span>" : "")).join("")}</nav>`;
+}
+
+const games = () => api("/api/games");
+function setNav(key) { document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === key)); }
+function setGameTheme(id) { if (id) document.body.dataset.game = id; else delete document.body.dataset.game; }
+
+
+// ------------------------------------------------------------------ monstruos no cazados
+// Lista por juego (en este navegador) de monstruos que el jugador aún no ha cazado: las builds
+// se recalculan sin el equipo que necesita materiales de esos monstruos.
+const missingKey = (game) => `missing:${game}`;
+const getMissing = (game) => store.get(missingKey(game), []);
+const setMissing = (game, list) => store.set(missingKey(game), list);
+const missingParam = (game) => {
+  const ids = getMissing(game).map((m) => m.id);
+  return ids.length ? `missing=${ids.join(",")}` : "";
+};
+
+// «Mi progreso»: especiales que el jugador SÍ ha cazado. Por defecto no se asume
+// cazado ninguno (a RM 45 no se recomienda equipo de Alatreon/Safi/Fatalis); marcar
+// uno aquí desbloquea su equipo en cacería y en builds por etapa.
+const huntedKey = (game) => `hunted:${game}`;
+const getHunted = (game) => store.get(huntedKey(game), []);
+const setHunted = (game, list) => store.set(huntedKey(game), list);
+const huntedParam = (game) => {
+  const ids = getHunted(game).map((m) => m.id);
+  return ids.length ? `hunted=${ids.join(",")}` : "";
+};
+
+// «Mis adornos»: inventario real del jugador por juego, con cantidades.
+// Si está activo, las builds solo usan adornos que tiene (owned_decos en la
+// API; «none» si no tiene ninguno). Si no, se usa el supuesto realista.
+const decoKey = (game) => `decos:${game}`;
+const decoActiveKey = (game) => `decosActive:${game}`;
+const getDecos = (game) => store.get(decoKey(game), {});
+const setDecos = (game, inv) => store.set(decoKey(game), inv);
+const isDecoActive = (game) => store.get(decoActiveKey(game), false);
+const setDecoActive = (game, on) => store.set(decoActiveKey(game), on);
+const ownedDecosParam = (game) => {
+  if (!isDecoActive(game)) return "";
+  const entries = Object.entries(getDecos(game)).filter(([, q]) => q > 0);
+  return `owned_decos=${entries.length ? entries.map(([id, q]) => `${id}:${q}`).join(",") : "none"}`;
+};
+const decoSummary = (game) => {
+  const inv = Object.values(getDecos(game)).filter((q) => q > 0);
+  return { kinds: inv.length, total: inv.reduce((a, b) => a + b, 0) };
+};
+
+function inventoryPanel(game) {
+  const active = isDecoActive(game);
+  const { kinds, total } = decoSummary(game);
+  return `<div class="missing-panel tex-leather frame-bronze">
+    <div><div class="eyebrow">Mis adornos</div>
+      <p>${active
+        ? `Inventario <b>activo</b>: ${total} adornos (${kinds} tipos). La build solo usa los que tienes.`
+        : "Inventario <b>sin activar</b>: se asume un farmeo realista de adornos a tu rango."}
+      Ajústalo en bloque en <a href="#/inventario/${esc(game)}">Mis adornos</a>.</p></div>
+    <div class="missing-chips">
+      <button class="mon-chip ${active ? "" : "off"}" data-deco-toggle="${esc(game)}"
+        title="Activar o desactivar tu inventario de adornos">${active ? "✓ Usando mi inventario" : "Usar mi inventario"}</button>
+    </div>
+  </div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-deco-toggle]");
+  if (!t) return;
+  e.preventDefault();
+  const game = t.dataset.decoToggle;
+  setDecoActive(game, !isDecoActive(game));
+  route(true);
+});
+
+const SPECIAL_MONSTERS = {
+  world: ["Safi'jiiva", "Alatreon", "Raging Brachydios", "Furious Rajang", "Kulve Taroth",
+    "Brute Tigrex", "Fatalis", "Rajang", "Stygian Zinogre", "Frostfang Barioth",
+    "Gold Rathian", "Silver Rathalos", "Ruiner Nergigante", "Shara Ishvalda",
+    "Scarred Yian Garuga", "Seething Bazelgeuse", "Savage Deviljho", "Blackveil Vaal Hazak"],
+  rise: ["Primordial Malzeno", "Amatsu", "Scorned Magnamalo", "Crimson Glow Valstrax",
+    "Furious Rajang", "Chaotic Gore Magala"],
+  wilds: ["Arkveld", "Gore Magala", "Mizutsune", "Lagiacrus", "Seregios", "Gogmazios"],
+};
+
+function missingPanel(game, chained = [], assumed = []) {
+  const list = getMissing(game);
+  const hunted = getHunted(game);
+  const chip = (m, attr, cls, title, mark) => `<button class="mon-chip ${cls}" ${attr}='${esc(JSON.stringify({ id: m.id, name: m.name, name_es: m.name_es, icon: m.icon }))}' title="${title}">
+      ${m.icon ? img(m.icon) : ""}<span>${esc(m.name_es || m.name)}</span><b>${mark}</b></button>`;
+  // En la vista de build solo lo accionable: especiales aún no cazados que
+  // puedes desbloquear y exclusiones manuales. Listar todos los cazados con ✓
+  // era un muro de chips redundante con la pestaña «Mi progreso».
+  return `<div class="missing-panel tex-leather frame-bronze">
+    <div><div class="eyebrow">Mi progreso</div>
+      <p>Por defecto los especiales se dan por <b>no cazados</b> y su equipo no se usa.
+      ${hunted.length ? `Tienes <b>${hunted.length}</b> marcados como cazados. ` : ""}
+      Pulsa un especial si ya lo has derrotado para desbloquear su equipo, o
+      gestiona la lista completa en <a href="#/progreso/${esc(game)}">Mi progreso</a>.</p></div>
+    <div class="missing-chips">
+      ${assumed.map((m) => chip(m, "data-hunted", "off", "Ya lo he cazado: desbloquear su equipo", "+")).join("")}
+      ${list.map((m) => `<button class="mon-chip off" data-unmiss="${m.id}" title="Quitar exclusión manual">
+      ${m.icon ? img(m.icon) : ""}<span>${esc(m.name_es || m.name)}</span><b>×</b></button>`).join("")}
+    </div>
+    ${chained.length ? `<div class="chained"><div class="eyebrow">También bloqueados (dependen de los anteriores)</div>
+      <div class="missing-chips">${chained.map((m) => `<span class="mon-chip locked" title="${esc(m.unlock || "")}">
+        ${m.icon ? img(m.icon) : ""}<span>${esc(m.name_es || m.name)}</span></span>`).join("")}</div></div>` : ""}
+  </div>`;
+}
+
+function requiredHtml(b) {
+  const groups = b.required_monsters || [];
+  if (!groups.length) return "";
+  const chip = (m) => `<button class="mon-chip" data-miss='${esc(JSON.stringify({ id: m.id, name: m.name, name_es: m.name_es, icon: m.icon }))}'
+      title="Pulsa si NO lo has cazado: se recalcula la build sin su equipo${m.unlock ? ` · Desbloqueo: ${esc(m.unlock)}` : ""}">${m.icon ? img(m.icon) : ""}<span>${esc(m.name_es || m.name)}${m.unlock ? `<small class="unlock-hint">${esc(m.unlock)}</small>` : ""}</span></button>`;
+  return `<div class="hn tex-parchment"><h4>¿Has cazado a estos monstruos? <span>${groups.length}</span></h4>
+    <p class="req-help">Para forjar este equipo necesitas sus materiales. Pulsa los que <b>no</b> hayas cazado y la build se recalcula.</p>
+    <div class="req-list">${groups.map((g) => g.any_of
+      ? `<div class="req-any"><small>Uno de:</small>${g.monsters.map(chip).join("")}</div>`
+      : chip(g.monsters[0])).join("")}</div></div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const add = e.target.closest("[data-miss]");
+  const del = e.target.closest("[data-unmiss]");
+  const hunt = e.target.closest("[data-hunted]");
+  const unhunt = e.target.closest("[data-unhunted]");
+  const game = document.body.dataset.game;
+  if (!game || (!add && !del && !hunt && !unhunt)) return;
+  if (hunt || unhunt) {
+    e.preventDefault();
+    let hunted = getHunted(game);
+    if (hunt) {
+      const m = JSON.parse(hunt.dataset.hunted);
+      if (!hunted.some((x) => x.id === m.id)) hunted.push(m);
+      setMissing(game, getMissing(game).filter((x) => x.id !== m.id));
+    } else {
+      const m = JSON.parse(unhunt.dataset.unhunted);
+      hunted = hunted.filter((x) => x.id !== m.id);
+    }
+    setHunted(game, hunted);
+    route(true);
+    return;
+  }
+  e.preventDefault();
+  let list = getMissing(game);
+  if (add) {
+    const m = JSON.parse(add.dataset.miss);
+    if (!list.some((x) => x.id === m.id)) list.push(m);
+  } else {
+    list = del.dataset.unmiss === "all" ? [] : list.filter((x) => String(x.id) !== del.dataset.unmiss);
+  }
+  setMissing(game, list);
+  route(true);
+});
+
+// ------------------------------------------------------------------ landing: tablón de misiones
+const STARS = { world: 8, rise: 7, wilds: 8, outlanders: 1 };
+
+function posterHtml(g) {
+  const mon = MONSTERS[g.id];
+  const weapons = g.expansions.reduce((a, e) => a + (e.counts?.weapons || 0), 0);
+  const armor = g.expansions.reduce((a, e) => a + (e.counts?.armor || 0), 0);
+  const ranks = g.expansions.map((e) => `${e.name} (${e.rank_label})`).join(" · ");
+  const tag = g.has_data ? "a" : "div";
+  return `<${tag} class="poster tex-parchment ${g.has_data ? "" : "unavailable"}" data-game="${esc(g.id)}" ${g.has_data ? `href="#/game/${esc(g.id)}"` : 'tabindex="0"'}>
+    <span class="pin"></span>
+    <div class="poster-kind">MISIÓN DE CAZA</div>
+    <div class="poster-stars">${"★".repeat(STARS[g.id] || 1)}</div>
+    <div class="poster-monster">${mon?.img ? img(mon.img, "", mon.name) : UNKNOWN_MONSTER}</div>
+    <h3>${esc(g.name)}</h3>
+    <div class="poster-sub">${esc(g.subtitle)}</div>
+    <dl class="quest-fields">
+      <dt>Objetivo</dt><dd>${mon?.img ? `Cazar a ${esc(mon.name)} y forjar tu build` : "Esperando informe del Gremio"}</dd>
+      <dt>Rangos</dt><dd>${esc(ranks)}</dd>
+      <dt>Arsenal</dt><dd>${g.has_data ? `${weapons.toLocaleString("es")} armas · ${armor.toLocaleString("es")} piezas` : "8 clases confirmadas"}</dd>
+      <dt>Lanzado</dt><dd>${esc(g.year)} · ${esc(g.platforms)}</dd>
+    </dl>
+    <div class="poster-foot"><span class="accept">${g.has_data ? "ACEPTAR MISIÓN ›" : "SIN DATOS AÚN"}</span><span class="wax-seal">${g.has_data ? "✓" : "?"}</span></div>
+    ${g.has_data ? "" : `<div class="stamp">PRÓXIMAMENTE</div>`}
+  </${tag}>`;
+}
+
+async function viewHome() {
+  setNav("home"); setGameTheme(null);
+  const gs = await games();
+  $app.innerHTML = `<div class="page fade-in">
+    <section class="guild-hero">
+      <div class="eyebrow">Gremio de Cazadores</div>
+      <h1>Tablón de Misiones</h1>
+      <p>Acepta el contrato de tu juego, elige tu arma y marca tu rango: te diremos qué equipo puedes forjar ahora mismo y cómo evoluciona hasta el final.</p>
+    </section>
+    <section class="board tex-wood">
+      <div class="board-plaque tex-leather frame-bronze">MISIONES DISPONIBLES</div>
+      <div class="posters">${gs.map(posterHtml).join("")}</div>
+    </section>
+    <h2 class="section-title">Archivos del Gremio</h2>
+    <p class="section-sub">Todo el equipo registrado, aunque no forme parte de ninguna build recomendada.</p>
+    <a class="hunt-banner tex-leather frame-bronze" href="#/caceria">
+      <div class="hb-icons">${["world", "rise", "wilds"].map((k) => img(MONSTERS[k].img, "", MONSTERS[k].name)).join("")}</div>
+      <div><div class="eyebrow">Nuevo</div><h3>Cacería: build contra un monstruo</h3>
+        <p>Elige el monstruo y el rango de la misión: la build se adapta a sus debilidades, sus zonas débiles y sus ataques.</p></div>
+      <span class="go">ELEGIR PRESA ›</span>
+    </a>
+    <div class="notes">
+      <a class="note tex-leather frame-bronze" href="#/arsenal"><div class="icon-frame lg r5">${img(classIcon("long-sword"), "class-icon")}</div>
+        <div><h3>Arsenal</h3><p>Árbol de forja de las 14 clases, juego a juego y expansión a expansión.</p><span class="go">ABRIR ›</span></div></a>
+      <a class="note tex-leather frame-bronze" href="#/armeria"><div class="icon-frame lg r7">${ARMOR_ICONS.head}</div>
+        <div><h3>Armería</h3><p>Sets de armadura con defensa, huecos, habilidades y bonificaciones.</p><span class="go">ABRIR ›</span></div></a>
+      <a class="note tex-leather frame-bronze" href="#/adornos"><div class="icon-frame lg r9">${JEWEL_ICON}</div>
+        <div><h3>Adornos</h3><p>Joyas por tamaño de hueco, rareza y habilidad.</p><span class="go">ABRIR ›</span></div></a>
+    </div>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ juego: elegir expansión y arma
+function rankTabs(g, current, href) {
+  return `<div class="rank-tabs">${g.expansions.map((e) => `<a class="rank-tab ${e.id === current ? "active" : ""}" href="${href(e)}">
+    ${esc(e.name)}<small>${e.is_dlc ? "EXPANSIÓN" : "JUEGO BASE"} · ${esc(e.rank_label)}</small></a>`).join("")}</div>`;
+}
+
+async function viewGame(gameId, expId) {
+  setNav("home"); setGameTheme(gameId);
+  const [gs, types] = await Promise.all([games(), api("/api/weapon-types")]);
+  const g = gs.find((x) => x.id === gameId);
+  if (!g) return notFound();
+  const exp = g.expansions.find((e) => e.id === expId) || g.expansions[0];
+  const mon = MONSTERS[exp.id] || MONSTERS[g.id];
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], [g.name]])}
+    <header class="plaque tex-leather frame-bronze">
+      ${mon?.img ? img(mon.img, "monster", mon.name) : `<div style="width:92px">${UNKNOWN_MONSTER}</div>`}
+      <div><div class="eyebrow">${esc(g.subtitle)}</div><h1>${esc(g.name)}</h1><p>${esc(g.year)} · ${esc(g.platforms)}</p></div>
+      ${rankTabs(g, exp.id, (e) => `#/game/${g.id}/${e.id}`)}
+    </header>
+    ${g.has_data ? `
+      <h2 class="section-title">Elige tu arma</h2>
+      <p class="section-sub">Verás la mejor build en cada etapa de ${esc(exp.name)} según tu ${exp.rank_label === "MR" ? "Rango Maestro" : "Rango de Cazador"}.</p>
+      <div class="class-grid">${g.weapon_types.map((t) => {
+        const n = types.find((x) => x.id === t.id)?.counts?.[exp.id] || 0;
+        return `<a class="class-card tex-leather frame-bronze ${n ? "" : "disabled"}" href="#/build/${esc(exp.id)}/${esc(t.id)}">
+          <div class="icon-frame">${img(classIcon(t.id), "class-icon")}</div><div class="name">${esc(t.name)}</div><div class="count">${n} ARMAS</div></a>`;
+      }).join("")}</div>`
+    : `<div class="empty-state tex-parchment" style="margin-top:28px"><h3>Informe pendiente</h3><p>${esc(g.note || "")}</p>
+        <p>Armas confirmadas: ${g.weapon_types.map((t) => esc(t.name)).join(" · ")}</p></div>`}
+  </div>`;
+}
+
+// ------------------------------------------------------------------ builds por rango
+function rankLabel(exp, t) {
+  const range = t.max_rank ? (t.max_rank > t.min_rank ? `${t.min_rank}–${t.max_rank}` : `${t.min_rank}`) : `${t.min_rank}+`;
+  return `${exp.rank_label} ${range}`;
+}
+
+async function viewBuilds(expId, typeId) {
+  setNav("home");
+  $app.innerHTML = loader();
+  const gameOf = expId.split("-")[0];
+  const qs = [missingParam(gameOf), huntedParam(gameOf), ownedDecosParam(gameOf)].filter(Boolean).join("&");
+  const res = await api(`/api/builds/${encodeURIComponent(expId)}/${encodeURIComponent(typeId)}${qs ? `?${qs}` : ""}`);
+  const { game: g, expansion: exp, weapon_type: wt, tiers } = res;
+  setGameTheme(g.id);
+  const gfull = (await games()).find((x) => x.id === g.id);
+  const key = `rank:${exp.id}`;
+  let myRank = store.get(key, null);
+  const rankName = exp.rank_label === "MR" ? "Rango Maestro" : "Rango de Cazador";
+
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], [g.name, `#/game/${g.id}/${exp.id}`], [exp.name, `#/game/${g.id}/${exp.id}`], [wt.name]])}
+    <header class="plaque tex-leather frame-bronze">
+      <div class="icon-frame lg r8">${img(classIcon(wt.id), "class-icon")}</div>
+      <div><div class="eyebrow">${esc(g.name)} · ${esc(exp.name)}</div><h1>${esc(wt.name)}</h1><p>${tiers.length} etapas con cambios de equipo</p></div>
+      ${rankTabs(gfull, exp.id, (e) => `#/build/${e.id}/${wt.id}`)}
+    </header>
+    ${missingPanel(g.id, res.blocked_by_missing || [])}
+    ${inventoryPanel(g.id)}
+    <p class="section-sub">${qs ? "Builds recalculadas al momento con tu progreso e inventario." : "Builds por etapa precalculadas con el optimizador; si marcas «Mi progreso» o activas tu inventario de adornos, se recalculan al momento con tu perfil."}</p>
+    ${tiers.length ? `<div class="build-layout">
+      <aside class="ledger tex-leather frame-bronze">
+        <h4>REGISTRO DE RANGOS</h4>
+        <div class="rank-field"><label for="myrank">Tu ${rankName}</label>
+          <div class="box"><span>${esc(exp.rank_label)}</span><input id="myrank" type="number" min="1" max="999" inputmode="numeric" placeholder="—" value="${myRank ?? ""}"></div></div>
+        <ol class="steps">${tiers.map((t, i) => `<li><a href="#tier-${i}" data-tier="${i}"><i class="gem"></i>
+          <span><b>${esc(rankLabel(exp, t))}</b><small>${esc(t.title)}</small></span></a></li>`).join("")}</ol>
+      </aside>
+      <div>${tiers.map((t, i) => tierHtml(exp, t, i)).join("")}</div>
+    </div>` : `<div class="empty-state tex-parchment" style="margin-top:28px"><h3>Sin builds</h3><p>No hay datos de esta arma en ${esc(exp.name)}.</p></div>`}
+  </div>`;
+
+  const input = document.getElementById("myrank");
+  if (!input) return;
+  const apply = () => {
+    const v = parseInt(input.value, 10);
+    myRank = Number.isFinite(v) && v > 0 ? v : null;
+    store.set(key, myRank);
+    let mine = -1;
+    tiers.forEach((t, i) => { if (myRank && t.min_rank <= myRank) mine = i; });
+    tiers.forEach((t, i) => {
+      const sec = document.getElementById(`tier-${i}`);
+      const link = document.querySelector(`[data-tier="${i}"]`);
+      const locked = myRank != null && t.min_rank > myRank;
+      sec.classList.toggle("locked", locked);
+      link.classList.toggle("locked", locked);
+      link.classList.toggle("open", myRank != null && !locked);
+      link.classList.toggle("mine", i === mine);
+      sec.querySelector(".tier-note").innerHTML = i === mine
+        ? `<div class="notice mine">★ Tu build para ${esc(exp.rank_label)} ${myRank}: todo lo que ves aquí ya lo puedes forjar.</div>`
+        : locked ? `<div class="notice locked">${LOCK}<span>Se desbloquea en ${esc(exp.rank_label)} ${t.min_rank}. Te la enseñamos para que sepas hacia dónde vas.</span></div>` : "";
+    });
+    return mine;
+  };
+  input.addEventListener("change", () => { const m = apply(); if (m >= 0) document.getElementById(`tier-${m}`).scrollIntoView(); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") input.dispatchEvent(new Event("change")); });
+  apply();
+  scrollSpy();
+}
+
+function tierHtml(exp, t, i) {
+  const merged = t.merged_ranks.length ? ` Sin cambios hasta ${exp.rank_label} ${t.max_rank ?? "máx."}.` : "";
+  return `<section class="tier" id="tier-${i}">
+    <div class="tier-head tex-leather frame-bronze">
+      <div class="tier-rank"><small>${exp.rank_label === "MR" ? "RANGO MAESTRO" : "RANGO DE CAZADOR"}</small><b>${esc(rankLabel(exp, t))}</b></div>
+      <div><h2>${esc(t.title)}</h2><p>${esc(t.description)}${esc(merged)}</p>
+        <div class="monsters">${(t.monsters || []).map((m) => `<span class="chip">${esc(m)}</span>`).join("")}</div></div>
+    </div>
+    <div class="tier-note"></div>
+    ${buildHtml(t.build)}
+  </section>`;
+}
+
+function skillChips(list, key = (s) => s.useful) {
+  return (list || []).map((s) => `<span class="skill ${key(s) ? "key" : ""}">${esc(s.name_es || s.name)} ${s.level}</span>`).join("");
+}
+
+function jewelsLine(decos) {
+  const used = decos.filter((d) => d.id);
+  // label trae las dos habilidades en las joyas dobles («… 4 · Anti fuego 2 +
+  // Protección divina 1»); sin eso no se sabe qué da cada combinada.
+  return used.length ? `<div class="row">${used.map((d) => `<span class="jewel"><i class="slot filled lv${d.size}" data-lv="${d.size}" style="--jewel:${jewelColor(d.color)}"></i>${esc(d.label || d.name_es || d.name)}</span>`).join("")}</div>` : "";
+}
+
+function buildHtml(b) {
+  const w = b.weapon;
+  const wDecos = (b.decorations || []).filter((d) => d.owner === "weapon");
+  const aff = w.affinity ? `<span class="stat ${w.affinity > 0 ? "pos" : "neg"}">Afinidad <b>${w.affinity > 0 ? "+" : ""}${w.affinity}%</b></span>` : "";
+  const weapon = `<div class="equip weapon ${rc(w.rarity)}">
+    ${iconFrame({ image: w.image, rarity: w.rarity, type: w.type, size: "lg" })}
+    <div>
+      <div class="kind">Arma ${rarTag(w.rarity)} ${unlockTag(w)}</div>
+      <div class="ename">${nm(w)} ${w.name_es && w.name_es !== w.name ? `<small>${esc(w.name)}</small>` : ""}</div>
+      <div class="row"><span class="stat">Ataque <b>${esc(w.attack)}</b></span>${elem(w.element, w.element_display ?? w.element_value, w.element_hidden)}${elem(w.element2, w.element2_display ?? w.element2_value)}${aff}
+        ${w.defense_bonus ? `<span class="stat">Defensa <b>+${w.defense_bonus}</b></span>` : ""}${slots(w.slots, wDecos)}</div>
+      ${w.sharpness ? `<div class="row">${sharpness(w.sharpness)}</div>` : ""}
+      ${w.skills?.length ? `<div class="row">${skillChips(w.skills, () => true)}</div>` : ""}
+      ${jewelsLine(wDecos)}
+    </div></div>`;
+  const pieces = b.armor.map((p) => {
+    if (p.empty) return `<div class="equip">${iconFrame({ kind: p.kind })}<div><div class="kind">${KIND_ES[p.kind]}</div><div class="ename" style="color:var(--dim)">Sin pieza útil</div></div></div>`;
+    const decos = (b.decorations || []).filter((d) => d.owner === p.kind);
+    return `<div class="equip ${rc(p.rarity)}">
+      ${iconFrame({ image: p.image, rarity: p.rarity, kind: p.kind })}
+      <div>
+        <div class="kind">${KIND_ES[p.kind]} ${rarTag(p.rarity)} ${unlockTag(p)} <span>DEF ${esc(p.defense)}</span> ${slots(p.slots, decos)}</div>
+        <div class="ename">${nm(p)} ${p.set_name ? `<small>· ${esc(p.set_name_es || p.set_name)}</small>` : ""}</div>
+        <div class="row">${skillChips(p.skills)}</div>
+        ${jewelsLine(decos)}
+      </div></div>`;
+  }).join("");
+  const charmDecos = (b.decorations || []).filter((d) => d.owner === "charm");
+  const charm = b.charm ? `<div class="equip ${rc(b.charm.rarity)}">${iconFrame({ rarity: b.charm.rarity, kind: "charm" })}<div>
+      <div class="kind">${b.charm.synthetic ? "Talismán" : "Amuleto"} ${rarTag(b.charm.rarity)} ${slots(b.charm.slots, charmDecos)}
+        ${b.charm.synthetic ? '<span class="random-tag" title="En Rise los talismanes son aleatorios">ALEATORIO</span>' : ""}</div>
+      <div class="ename">${nm(b.charm)}</div>
+      <div class="row">${skillChips(b.charm.skills, () => true)}</div>
+      ${jewelsLine(charmDecos)}
+      ${b.charm.synthetic ? `<div class="row talisman-note">Objetivo realista para esta etapa · ${esc(b.charm.method || "Crisol de fusión")}. Busca uno igual o mejor.</div>` : ""}
+    </div></div>` : "";
+
+  const skills = b.skills.filter((s) => s.level > 0).map((s) => `<div class="skill-line" title="${esc(s.description || "")}">
+      <span class="n ${s.category}">${esc(s.name_es || s.name)}</span><span class="lv">${s.level}/${s.max}</span>
+      <div class="gauge ${s.category}">${Array.from({ length: Math.min(s.max, 10) }, (_, i) => `<i class="${i < s.level ? "on" : ""} ${s.level >= s.max ? "max" : ""}"></i>`).join("")}</div></div>`).join("");
+  const bonuses = b.set_bonuses.filter((x) => x.ranks.some((r) => r.active)).map((x) => `<div class="skill-line"><span class="n">${esc(x.name_es || x.name)}</span><span class="lv">${x.pieces} pzs</span>
+      <div style="grid-column:1/-1;font-size:12px;color:var(--ink-soft)">${x.ranks.filter((r) => r.active).map((r) => esc(r.skill_es || r.skill)).join(" · ")}</div></div>`).join("");
+  const alts = (b.alternatives || []).map((a) => `<div class="alt"><span>${nm(a)} · R${esc(a.rarity)}</span>
+      <span class="num">${esc(a.attack)}${a.element && a.element_value && !a.element_hidden ? ` · ${esc((ELEMENTS[a.element.toLowerCase()] || [a.element])[0])} ${esc(a.element_display ?? a.element_value)}` : ""}</span></div>`).join("");
+  // Kulve Taroth: rayo con el manto dorado, hielo sin él. Cada fase trae su
+  // mejor arma (y cigua) calculada; la build principal es la fase sin manto.
+  const phases = (b.phase_builds || []).map((p) => `<div class="phase">
+      <div class="alt"><span><b>${esc(p.title)}</b> · ${esc(p.element_es)}</span>
+      <span class="num">${nm(p.weapon)} · R${esc(p.weapon.rarity)}${p.weapon.element_value && !p.weapon.element_hidden ? ` · ${esc(p.element_es)} ${esc(p.weapon.element_display ?? p.weapon.element_value)}` : ""}</span></div>
+      <div class="phase-note">${esc(p.objective)}</div>
+      <div class="phase-note">Cigua: ${p.charm ? nm(p.charm) : "—"}${p.same_armor ? " · misma armadura que la otra variante: basta cambiar arma y cigua en el campamento." : ` · armadura: ${p.armor.map((a) => esc(a.name_es || a.name || "")).join(", ")} (guarda un conjunto para cada una).`}</div>
+    </div>`).join("");
+  // Alternativas clicables: pinchar una recalcula la build entera con esa
+  // arma (p. ej. ir con sello de ancianos en vez de hielo contra Safi).
+  const wcomp = (b.weapon_comparison || []).map((c) => `<div class="phase ${c.chosen ? "picked" : ""}">
+      <div class="alt"><span>${c.chosen ? "★ " : ""}<b>${esc(c.name_es || c.name)}</b>${c.chosen ? (b.pinned_weapon ? " (fijada por ti)" : " (elegida)") : ""}</span>
+      <span class="num">daño est. ${esc(c.power)}${c.chosen ? "" : ` (${c.delta_pct > 0 ? "+" : ""}${esc(c.delta_pct)}%)`}</span></div>
+      <div class="phase-note">${esc(c.note)}</div>
+      ${c.chosen ? "" : `<button class="pick-weapon" data-weapon-pick="${esc(c.id)}">Usar esta arma y recalcular la build</button>`}
+    </div>`).join("") + (b.pinned_weapon
+      ? `<button class="pick-weapon unpin" data-weapon-unpin="1">Volver a la arma recomendada</button>` : "");
+  // Buscador de armas: nadie se sabe el nombre de cada arma, así que se
+  // busca por monstruo del que procede («Odogaron», «Ébano»), por elemento
+  // o por nombre, con filtros rápidos. La lista (ordenada por daño estimado
+  // contra este monstruo) la rellena viewMonster desde /api/hunt/.../weapons.
+  const weaponSearch = b.weapon_comparison ? `<div class="weapon-search">
+      <p class="phase-note">¿Quieres ir con otra arma? Búscala por el monstruo del que
+      procede (p. ej. «Odogaron» o «Ébano»), por elemento o por nombre, y fíjala:
+      la build se recalcula entera alrededor de ella.</p>
+      <input class="search ws-q" type="search" placeholder="Buscar por monstruo, elemento o nombre…"
+        aria-label="Buscar arma por monstruo, elemento o nombre">
+      <div class="ws-filters">
+        <button class="ws-chip active" data-ws-element="">Todos</button>
+        ${Object.entries(ELEMENTS).map(([k, [es]]) =>
+          `<button class="ws-chip" data-ws-element="${k}">${es}</button>`).join("")}
+      </div>
+      <div class="ws-filters">
+        <button class="ws-chip" data-ws-toggle="seal">Sello de ancianos</button>
+        <button class="ws-chip" data-ws-toggle="craftable">Solo forjables con mi progreso</button>
+        ${b.pinned_weapon ? `<button class="ws-chip unpin" data-weapon-unpin="1">Volver a la recomendada</button>` : ""}
+      </div>
+      <div class="ws-results">${loader()}</div>
+    </div>` : "";
+  const mantles = (b.mantles || []).map((mt) => `<div class="phase">
+      <div class="alt"><span><b>${esc(mt.name)}</b></span></div>
+      <div class="phase-note">${esc(mt.why)}. Desbloqueo: ${esc(mt.unlock)}.</div>
+    </div>`).join("") + (b.mantles_note ? `<div class="phase-note">${esc(b.mantles_note)}</div>` : "");
+  // Joyas por bloques de fuente/misión: todo lo que sale de la misma
+  // misión junto, niveles 1 a 4, sin repetir el párrafo por joya.
+  const farming = (b.jewel_farming || []).map((blk) => `<div class="phase">
+      <div class="alt"><span><b>${esc(blk.source)}</b></span></div>
+      <div class="phase-note">${esc(blk.detail)}</div>
+      ${blk.jewels.map((j) => `<div class="alt jewel-line"><span>${esc(j.label)}${j.copies > 1 ? ` ×${esc(j.copies)}` : ""}</span>
+        <span class="num">hueco ${esc(j.size)}${j.rarity ? ` · rareza ${esc(j.rarity)}` : ""}</span></div>`).join("")}
+    </div>`).join("");
+
+  // Panel derecho acogedor: resumen de un vistazo arriba y el detalle en
+  // secciones plegables. Antes era un muro de texto seguido que nadie lee.
+  const activeBonuses = b.set_bonuses.filter((x) => x.ranks.some((r) => r.active))
+    .flatMap((x) => x.ranks.filter((r) => r.active).map((r) => r.skill_es || r.skill));
+  const keySkills = b.skills.filter((x) => x.level > 0 && x.category !== "comodidad")
+    .slice(0, 5).map((x) => `${esc(x.name_es || x.name)} ${x.level}`);
+  const summary = `<div class="hn tex-parchment summary-card"><h4>Resumen</h4>
+    <p><b>${nm(w)}</b>${w.element && w.element_value && !w.element_hidden
+      ? ` · ${esc((ELEMENTS[w.element.toLowerCase()] || [w.element])[0])} ${esc(w.element_display ?? w.element_value)}` : ""}
+      ${b.pinned_weapon ? " · fijada por ti" : ""}</p>
+    ${activeBonuses.length ? `<p>${activeBonuses.map(esc).join(" + ")}</p>` : ""}
+    ${keySkills.length ? `<p>${keySkills.join(" · ")}</p>` : ""}
+    ${b.mantles?.length ? `<p>Mantos: ${b.mantles.map((mt) => esc(mt.name)).join(" + ")}</p>` : ""}
+    <p class="summary-hint">El porqué y el detalle, en las secciones de abajo.</p></div>`;
+  const section = (title, body, open = false) => body
+    ? `<details class="hn tex-parchment fold" ${open ? "open" : ""}><summary><h4>${esc(title)}</h4></summary>${body}</details>` : "";
+  return `<div class="build">
+    <div class="loadout tex-leather frame-bronze"><h3>EQUIPAMIENTO</h3>${weapon}${pieces}${charm}</div>
+    <div class="hunter-notes">
+      ${summary}
+      ${requiredHtml(b)}
+      ${section(b.phase_title || "Fases", phases, true)}
+      ${section("Por qué esta arma", wcomp, true)}
+      ${section("Buscar otra arma", weaponSearch, true)}
+      ${section("Mantos", mantles)}
+      ${section("Cómo conseguir estas joyas", farming)}
+      ${section("Notas del cazador", `<ul class="why">${b.explanation.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`)}
+      ${section(`Habilidades (${b.skills.filter((s) => s.level > 0).length})`, skills + bonuses)}
+      ${section("Otras armas a considerar", alts)}
+    </div>
+  </div>`;
+}
+
+let spyObserver;
+function scrollSpy() {
+  spyObserver?.disconnect();
+  const links = [...document.querySelectorAll("[data-tier]")];
+  spyObserver = new IntersectionObserver((entries) => {
+    entries.forEach((en) => {
+      if (en.isIntersecting) {
+        const i = en.target.id.split("-")[1];
+        links.forEach((l) => l.classList.toggle("spy", l.dataset.tier === i));
+      }
+    });
+  }, { rootMargin: "-30% 0px -60% 0px" });
+  document.querySelectorAll(".tier").forEach((s) => spyObserver.observe(s));
+  links.forEach((l) => l.addEventListener("click", (e) => {
+    e.preventDefault();
+    document.getElementById(`tier-${l.dataset.tier}`)?.scrollIntoView({ behavior: "smooth" });
+  }));
+}
+
+// ------------------------------------------------------------------ catálogo
+function expTabs(gs, current, base) {
+  return `<div class="tabs">${gs.filter((g) => g.has_data).flatMap((g) => g.expansions.map((e) =>
+    `<a class="tab ${e.id === current ? "active" : ""}" href="${base}/${esc(e.id)}">${esc(g.name.replace("Monster Hunter", "MH").replace(":", ""))}${e.is_dlc ? ` · ${esc(e.name)}` : ""}</a>`)).join("")}</div>`;
+}
+
+function searchable(listId, inputId, render) {
+  render("");
+  document.getElementById(inputId).addEventListener("input", (e) => render(e.target.value));
+}
+
+async function viewArsenal(typeId, expId) {
+  setNav("arsenal");
+  const [gs, types] = await Promise.all([games(), api("/api/weapon-types")]);
+  if (!typeId) {
+    setGameTheme(null);
+    $app.innerHTML = `<div class="page fade-in">${crumbs([["Misiones", "#/"], ["Arsenal"]])}
+      <section class="guild-hero"><div class="eyebrow">Arsenal</div><h1>Clases de arma</h1><p>Elige una clase para recorrer su árbol de forja en cada juego.</p></section>
+      ${rule()}
+      <div class="class-grid">${types.map((t) => {
+        const total = Object.values(t.counts).reduce((a, b) => a + b, 0);
+        return `<a class="class-card tex-leather frame-bronze" href="#/arsenal/${esc(t.id)}"><div class="icon-frame">${img(classIcon(t.id), "class-icon")}</div>
+          <div class="name">${esc(t.name)}</div><div class="count">${total} ARMAS · ${t.games.length} JUEGOS</div></a>`;
+      }).join("")}</div></div>`;
+    return;
+  }
+  const t = types.find((x) => x.id === typeId);
+  if (!t) return notFound();
+  expId = expId || gs.filter((g) => g.has_data).flatMap((g) => g.expansions)[0].id;
+  const exp = gs.flatMap((g) => g.expansions).find((e) => e.id === expId);
+  if (!exp) return notFound();
+  setGameTheme(exp.game_id);
+  $app.innerHTML = `<div class="page fade-in">${crumbs([["Arsenal", "#/arsenal"], [t.name]])}
+    <header class="plaque tex-leather frame-bronze"><div class="icon-frame lg r8">${img(classIcon(t.id), "class-icon")}</div>
+      <div><div class="eyebrow">Árbol de forja</div><h1>${esc(t.name)}</h1><p>${esc(t.name_en)}</p></div><div></div></header>
+    <div class="toolbar">${expTabs(gs, expId, `#/arsenal/${t.id}`)}<input class="search" id="q" placeholder="Buscar arma…" aria-label="Buscar arma"></div>
+    <div id="list">${loader()}</div></div>`;
+  const list = await api(`/api/weapons?type=${encodeURIComponent(typeId)}&expansion=${encodeURIComponent(expId)}`);
+  searchable("list", "q", (q) => {
+    const ql = q.toLowerCase();
+    const items = list.filter((w) => !ql || (w.name + " " + (w.name_es || "")).toLowerCase().includes(ql)).slice(0, 500);
+    const byRar = {};
+    items.forEach((w) => (byRar[w.rarity] ||= []).push(w));
+    document.getElementById("list").innerHTML = items.length ? Object.keys(byRar).sort((a, b) => a - b).map((r) => `
+      <section class="forge-tier ${rc(+r)}"><h3>RAREZA ${esc(r)}</h3><div class="forge-grid">${byRar[r].map((w) => `
+        <div class="forge-node tex-leather frame-bronze ${rc(w.rarity)}">
+          ${iconFrame({ image: w.image, rarity: w.rarity, type: w.weapon_type_id })}
+          <div>
+            <div class="fname">${nm(w)}</div>
+            <div class="fsub">${w.name_es && w.name_es !== w.name ? esc(w.name) : ""}${w.extra?.category ? ` · ${esc(w.extra.category)}` : ""} ${unlockTag(w)}</div>
+            <div class="row"><span class="stat">ATQ <b>${esc(w.attack_display)}</b></span>${elem(w.element, w.element_display ?? w.element_value, w.element_hidden)}${elem(w.element2, w.element2_display ?? w.element2_value)}
+              ${w.affinity ? `<span class="stat ${w.affinity > 0 ? "pos" : "neg"}">AFI <b>${w.affinity > 0 ? "+" : ""}${w.affinity}%</b></span>` : ""}${slots(w.slots)}</div>
+            ${w.sharpness ? `<div class="row">${sharpness(w.sharpness)}</div>` : ""}
+            ${w.skills?.length ? `<div class="row">${skillChips(w.skills, () => true)}</div>` : ""}
+          </div></div>`).join("")}</div></section>`).join("")
+      : `<div class="empty-state tex-parchment"><h3>Sin resultados</h3><p>Esta clase no existe en ${esc(exp.name)} o no coincide con la búsqueda.</p></div>`;
+  });
+}
+
+async function viewArmeria(expId) {
+  setNav("armeria");
+  const gs = await games();
+  expId = expId || gs[0].expansions[0].id;
+  const exp = gs.flatMap((g) => g.expansions).find((e) => e.id === expId);
+  if (!exp) return notFound();
+  setGameTheme(exp.game_id);
+  $app.innerHTML = `<div class="page fade-in">${crumbs([["Misiones", "#/"], ["Armería"]])}
+    <section class="guild-hero"><div class="eyebrow">Armería</div><h1>Sets de armadura</h1><p>Cada pieza con su rareza, defensa, huecos y habilidades.</p></section>
+    <div class="toolbar">${expTabs(gs, expId, "#/armeria")}<input class="search" id="q" placeholder="Buscar set o pieza…" aria-label="Buscar armadura"></div>
+    <div id="list">${loader()}</div></div>`;
+  const sets = await api(`/api/armor?expansion=${encodeURIComponent(expId)}`);
+  searchable("list", "q", (q) => {
+    const ql = q.toLowerCase();
+    const items = sets.filter((s) => !ql || [s.name, s.name_es, ...s.pieces.flatMap((p) => [p.name, p.name_es])].join(" ").toLowerCase().includes(ql));
+    document.getElementById("list").innerHTML = items.length ? `<div class="catalog-grid">${items.slice(0, 300).map((s) => `
+      <article class="set-card tex-leather frame-bronze"><h3>${nm(s)} ${rarTag(s.rarity)}</h3>
+        ${s.bonus_name ? `<div class="bonus">◆ ${esc(s.bonus_name_es || s.bonus_name)}: ${s.bonus_ranks.map((r) => `${r.pieces} pzs → ${esc(r.skill)}`).join(" · ")}</div>` : ""}
+        ${s.group_name ? `<div class="bonus">◇ ${esc(s.group_name_es || s.group_name)}: ${s.group_ranks.map((r) => `${r.pieces} pzs → ${esc(r.skill)}`).join(" · ")}</div>` : ""}
+        ${s.pieces.map((p) => `<div class="piece">${iconFrame({ image: p.image, rarity: p.rarity, kind: p.kind, size: "sm" })}
+          <div><div class="pn">${nm(p)} ${unlockTag(p)}</div><div class="ps">${KIND_ES[p.kind]} · DEF ${esc(p.defense_base)}${p.defense_max && p.defense_max !== p.defense_base ? `–${esc(p.defense_max)}` : ""} · ${p.skills.map((k) => `${esc(k.name_es || k.name)} ${k.level}`).join(", ") || "sin habilidades"}</div></div>
+          ${slots(p.slots)}</div>`).join("")}
+      </article>`).join("")}</div>` : `<div class="empty-state tex-parchment"><h3>Sin resultados</h3></div>`;
+  });
+}
+
+async function viewAdornos(expId) {
+  setNav("adornos");
+  const gs = await games();
+  expId = expId || gs[0].expansions[0].id;
+  const exp = gs.flatMap((g) => g.expansions).find((e) => e.id === expId);
+  if (!exp) return notFound();
+  setGameTheme(exp.game_id);
+  $app.innerHTML = `<div class="page fade-in">${crumbs([["Misiones", "#/"], ["Adornos"]])}
+    <section class="guild-hero"><div class="eyebrow">Adornos</div><h1>Joyas y adornos</h1><p>Se engarzan en los huecos de armas y armaduras para sumar habilidades.</p></section>
+    <div class="toolbar">${expTabs(gs, expId, "#/adornos")}<input class="search" id="q" placeholder="Buscar adorno o habilidad…" aria-label="Buscar adorno"></div>
+    <div id="list">${loader()}</div></div>`;
+  const ds = await api(`/api/decorations?expansion=${encodeURIComponent(expId)}`);
+  searchable("list", "q", (q) => {
+    const ql = q.toLowerCase();
+    const items = ds.filter((d) => !ql || [d.name, d.name_es, ...d.skills.flatMap((s) => [s.name, s.name_es])].join(" ").toLowerCase().includes(ql));
+    document.getElementById("list").innerHTML = items.length ? `<div class="catalog-grid">${items.map((d) => `
+      <div class="piece tex-leather frame-bronze" style="padding:10px 12px;clip-path:var(--cut-a)">
+        <div class="icon-frame sm ${rc(d.rarity || 5)}"><i class="slot filled lv${d.slot}" data-lv="${d.slot}" style="--jewel:${jewelColor(d.color)}"></i></div>
+        <div><div class="pn">${nm(d)}</div><div class="ps">${d.skills.map((s) => `${esc(s.name_es || s.name)} +${s.level}`).join(" · ")}</div></div>
+        <div>${d.rarity ? rarTag(d.rarity) : ""}<div class="ps" style="text-align:right">${d.kind !== "any" ? (d.kind === "weapon" ? "arma" : "armadura") : ""}</div></div>
+      </div>`).join("")}</div>` : `<div class="empty-state tex-parchment"><h3>Sin resultados</h3></div>`;
+  });
+}
+
+// ------------------------------------------------------------------ cacería: build contra un monstruo
+const RANK_LABEL = { low: "Rango Bajo", high: "Rango Alto", master: "Rango Maestro" };
+const RANK_SHORT = { low: "RB", high: "RA", master: "RM" };
+const EL_KEYS = ["fire", "water", "thunder", "ice", "dragon"];
+const ST_ES = { poison: "Veneno", sleep: "Sueño", paralysis: "Parálisis", blast: "Nitro", stun: "Aturdir" };
+const QUEST_EXP = {
+  world: { low: "world-base", high: "world-base", master: "world-iceborne" },
+  rise: { low: "rise-base", high: "rise-base", master: "rise-sunbreak" },
+  wilds: { low: "wilds-base", high: "wilds-base" },
+};
+
+function weakChips(weak, min = 2) {
+  return EL_KEYS.filter((e) => (weak[`element:${e}`] || 0) >= min)
+    .sort((a, b) => weak[`element:${b}`] - weak[`element:${a}`])
+    .map((e) => `<span class="weak-chip" style="--el:${ELEMENTS[e][1]}">${ELEMENTS[e][0]} ${"★".repeat(weak[`element:${e}`])}</span>`).join("");
+}
+
+const monsterIcon = (m, cls = "") => (m.icon ? img(m.icon, cls, m.name) : `<span class="${cls}">${UNKNOWN_MONSTER}</span>`);
+
+async function viewHunt(gameId) {
+  setNav("caceria");
+  const gs = (await games()).filter((g) => g.has_data);
+  gameId = gs.some((g) => g.id === gameId) ? gameId : gs[0].id;
+  setGameTheme(gameId);
+  $app.innerHTML = `<div class="page fade-in">${crumbs([["Misiones", "#/"], ["Cacería"]])}
+    <section class="guild-hero"><div class="eyebrow">Cacería</div><h1>Elige tu presa</h1>
+      <p>Selecciona el monstruo y el rango de la misión: la build se calcula contra sus zonas débiles, su debilidad elemental y los ataques que usa.</p></section>
+    <div class="toolbar"><div class="tabs">${gs.map((g) => `<a class="tab ${g.id === gameId ? "active" : ""}" href="#/caceria/${g.id}">${esc(g.name.replace("Monster Hunter", "MH").replace(":", ""))}</a>`).join("")}</div>
+      <input class="search" id="q" placeholder="Buscar monstruo…" aria-label="Buscar monstruo"></div>
+    <div id="list">${loader()}</div></div>`;
+  const ms = await api(`/api/monsters?game=${encodeURIComponent(gameId)}`);
+  searchable("list", "q", (q) => {
+    const ql = q.toLowerCase();
+    const items = ms.filter((m) => !ql || `${m.name} ${m.name_es || ""}`.toLowerCase().includes(ql));
+    document.getElementById("list").innerHTML = items.length ? `<div class="monster-grid">${items.map((m) => `
+      <a class="monster-card tex-leather frame-bronze" href="#/caceria/${esc(gameId)}/${m.id}">
+        <div class="medallion">${monsterIcon(m)}</div>
+        <div class="mname">${nm(m)}</div>
+        <div class="ranks">${["low", "high", "master"].map((r) => (m.ranks.includes(r) ? `<span class="rank-pill ${r}">${RANK_SHORT[r]}</span>` : "")).join("")}</div>
+        <div class="weaks">${weakChips(m.weaknesses) || '<span class="weak-chip none">Sin debilidad clara</span>'}</div>
+      </a>`).join("")}</div>` : `<div class="empty-state tex-parchment"><h3>Sin resultados</h3></div>`;
+  });
+}
+
+function hitzoneTable(m) {
+  const cols = [["cut", "Corte"], ["impact", "Impacto"], ["shot", "Disparo"], ...EL_KEYS.map((e) => [e, ELEMENTS[e][0]])];
+  const heat = (k, v) => {
+    if (v == null) return "";
+    const phys = ["cut", "impact", "shot"].includes(k);
+    const lv = phys ? (v >= 45 ? 3 : v >= 30 ? 2 : 1) : (v >= 20 ? 3 : v >= 10 ? 2 : v > 0 ? 1 : 0);
+    return `hz${lv}`;
+  };
+  return `<div class="hz-wrap"><table class="hz"><thead><tr><th>Parte</th>${cols.map(([, l]) => `<th>${esc(l)}</th>`).join("")}</tr></thead>
+    <tbody>${m.hitzones.map((h) => `<tr><td>${esc(h.part)}</td>${cols.map(([k]) => `<td class="${heat(k, h[k])}">${h[k] == null ? "–" : Math.round(h[k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
+async function viewMonster(gameId, monsterId, rank, weapon) {
+  setNav("caceria"); setGameTheme(gameId);
+  const [m, gs] = await Promise.all([api(`/api/monsters/${monsterId}`), games()]);
+  const g = gs.find((x) => x.id === m.game_id);
+  // Por defecto, el rango más alto que el jugador ya usa: si tiene RM guardado
+  // y el monstruo tiene misión de Rango Maestro (Kulve: «Eterna codicia»), esa;
+  // no limitarlo al cerco de Rango Alto.
+  const savedMR = QUEST_EXP[m.game_id]?.master ? store.get(`rank:${QUEST_EXP[m.game_id].master}`, null) : null;
+  rank = m.ranks.includes(rank) ? rank
+    : (savedMR && m.ranks.includes("master")) ? "master"
+    : m.ranks.includes("high") ? "high" : m.ranks[0];
+  const base = `#/caceria/${m.game_id}/${m.id}`;
+  const stars = (n) => `<span class="stars">${"★".repeat(n)}<i>${"★".repeat(Math.max(0, 3 - n))}</i></span>`;
+  const rankKey = `rank:${QUEST_EXP[m.game_id]?.[rank] || m.game_id}`;
+  const rankLbl = rank === "master" ? "MR" : "HR";
+  const rankName = rank === "master" ? "Rango Maestro" : "Rango de Cazador";
+  const myRank = store.get(rankKey, null);
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Cacería", "#/caceria"], [g.name, `#/caceria/${m.game_id}`], [m.name_es || m.name]])}
+    <header class="plaque tex-leather frame-bronze">
+      <div class="medallion lg">${monsterIcon(m)}</div>
+      <div><div class="eyebrow">Presa · ${esc(g.name)}</div><h1>${nm(m)}</h1>
+        <p>${m.threats_es.length ? `Ataques: ${m.threats_es.map(esc).join(" · ")}` : ""}${m.threats_source === "estimado" ? " (estimado)" : ""}</p></div>
+      <div class="rank-tabs">${["low", "high", "master"].filter((r) => m.ranks.includes(r)).map((r) =>
+        `<a class="rank-tab ${r === rank ? "active" : ""}" href="${base}/${r}${weapon ? `/${weapon}` : ""}">${RANK_LABEL[r]}<small>MISIÓN</small></a>`).join("")}</div>
+    </header>
+    <div class="hunt-controls">
+      ${m.forms.length ? `<div class="forms"><span class="ctl-label">Forma</span><div class="tabs">${m.forms.map((f) =>
+        `<a class="tab ${f.id === m.id ? "active" : ""}" href="#/caceria/${m.game_id}/${f.id}/${rank}${weapon ? `/${weapon}` : ""}">${esc(f.label)}</a>`).join("")}</div></div>` : ""}
+      <div class="rank-field inline"><label for="myrank">Tu ${rankName}</label>
+        <div class="box"><span>${esc(rankLbl)}</span><input id="myrank" type="number" min="1" max="999" inputmode="numeric" placeholder="—" value="${myRank ?? ""}"></div>
+        <small>Vacío = mejor equipo del rango</small></div>
+      <label class="rank-field inline" title="La build no usará equipo que requiera materiales de este monstruo">
+        <input type="checkbox" id="firsthunt" ${store.get(`first:${m.id}`, true) ? "checked" : ""}>
+        <span>Aún no lo he cazado</span><small>Sin equipo de este monstruo</small></label>
+    </div>
+    ${m.notes?.length ? `<div class="notice mine variant-note">★ ${m.notes.map(esc).join(" ")}</div>` : ""}
+    <div class="dossier">
+      <div class="hn tex-parchment"><h4>Debilidades</h4>
+        ${EL_KEYS.map((e) => `<div class="weak-line"><span class="ink-${e}">${ELEMENTS[e][0]}</span>${stars(m.weaknesses[`element:${e}`] || 0)}</div>`).join("")}
+        <div class="weak-sep"></div>
+        ${Object.entries(ST_ES).map(([k, l]) => `<div class="weak-line"><span>${l}</span>${stars(m.weaknesses[`status:${k}`] || 0)}</div>`).join("")}
+      </div>
+      <div class="hn tex-parchment"><h4>Zonas de golpe <span>% de daño recibido</span></h4>${hitzoneTable(m)}</div>
+    </div>
+    <h2 class="section-title">Elige tu arma</h2>
+    <p class="section-sub">Build para cazar a ${nm(m)} en ${RANK_LABEL[rank]}, con el mejor equipo disponible en ese rango.</p>
+    <div class="class-grid">${g.weapon_types.map((t) => `<a class="class-card tex-leather frame-bronze ${t.id === weapon ? "selected" : ""}" href="${base}/${rank}/${t.id}">
+      <div class="icon-frame">${img(classIcon(t.id), "class-icon")}</div><div class="name">${esc(t.name)}</div></a>`).join("")}</div>
+    <div id="missing-slot">${weapon ? missingPanel(m.game_id) : ""}</div>
+    ${weapon ? inventoryPanel(m.game_id) : ""}
+    ${weapon ? '<div id="my-equipment"></div>' : ""}
+    <div id="hunt-build">${weapon ? loader() : ""}</div>
+  </div>`;
+  document.getElementById("myrank").addEventListener("change", (e) => {
+    const v = parseInt(e.target.value, 10);
+    store.set(rankKey, Number.isFinite(v) && v > 0 ? v : null);
+    viewMonster(gameId, monsterId, rank, weapon);
+  });
+  document.getElementById("myrank").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.dispatchEvent(new Event("change")); });
+  document.getElementById("firsthunt").addEventListener("change", (e) => {
+    store.set(`first:${m.id}`, e.target.checked);
+    viewMonster(gameId, monsterId, rank, weapon);
+  });
+  if (!weapon) return;
+  // Arma fijada al pinchar una alternativa de «Por qué esta arma» o una del
+  // buscador: se recalcula la build entera con ella; el botón de volver la suelta.
+  let pinnedWeaponId = null;
+  // Estado del buscador de armas: sobrevive al recálculo al fijar una, para
+  // no perder la búsqueda («Odogaron») justo cuando la has encontrado.
+  const wsState = { q: "", element: "", seal: false, craftable: false, list: null };
+  const normQ = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+  const initWeaponSearch = async () => {
+    const box = document.querySelector(".weapon-search");
+    if (!box) return;
+    const input = box.querySelector(".ws-q");
+    const results = box.querySelector(".ws-results");
+    input.value = wsState.q;
+    box.querySelectorAll("[data-ws-element]").forEach((c) =>
+      c.classList.toggle("active", c.dataset.wsElement === wsState.element));
+    box.querySelectorAll("[data-ws-toggle]").forEach((c) =>
+      c.classList.toggle("active", !!wsState[c.dataset.wsToggle]));
+    const render = () => {
+      if (!wsState.list) return;
+      const q = normQ(wsState.q.trim());
+      const hits = wsState.list.filter((w) =>
+        (!q || w.search_text.includes(q))
+        && (!wsState.element || w.element === wsState.element || w.element2 === wsState.element)
+        && (!wsState.seal || w.elderseal)
+        && (!wsState.craftable || w.craftable));
+      results.innerHTML = hits.length
+        ? `<div class="phase-note">${hits.length} armas · ordenadas por daño estimado contra ${nm(m)}${hits.length > 30 ? " · se muestran las 30 primeras, afina la búsqueda" : ""}</div>`
+          + hits.slice(0, 30).map((w) => `<div class="phase ws-item ${w.id === pinnedWeaponId ? "picked" : ""}">
+            <div class="ws-head">${iconFrame({ image: w.image, rarity: w.rarity, type: weapon, size: "sm" })}
+              <div class="ws-main">
+                <div class="alt"><span>${w.id === pinnedWeaponId ? "★ " : ""}<b>${esc(w.name_es || w.name)}</b>${w.id === pinnedWeaponId ? " (fijada por ti)" : ""} ${rarTag(w.rarity)}</span>
+                <span class="num">daño est. ${esc(w.power)}</span></div>
+                <div class="row"><span class="stat">ATQ <b>${esc(w.attack)}</b></span>${elem(w.element, w.element_display, w.element_hidden)}${elem(w.element2, w.element2_display)}
+                  <span class="stat ${w.affinity > 0 ? "pos" : w.affinity < 0 ? "neg" : ""}">AFI <b>${w.affinity > 0 ? "+" : ""}${esc(w.affinity)}%</b></span>${slots(w.slots)}
+                  ${w.elderseal ? `<span class="stat">Sello de ancianos${w.elderseal_level ? ` (${esc(w.elderseal_level)})` : ""}</span>` : ""}</div>
+                ${w.sharpness ? `<div class="row">${sharpness(w.sharpness)}</div>` : ""}
+                ${w.sources?.length ? `<div class="phase-note">Procede de: ${w.sources.map((s) => esc(s.name_es || s.name)).join(" · ")}</div>` : ""}
+                ${w.craftable ? "" : `<div class="phase-note ws-warn">⚠ Según tu progreso aún no podrías forjarla: requiere ${w.blockers.map(esc).join(", ")}. Puedes fijarla igualmente.</div>`}
+              </div></div>
+            ${w.id === pinnedWeaponId ? "" : `<button class="pick-weapon" data-weapon-pick="${esc(w.id)}">Usar esta arma y recalcular la build</button>`}
+          </div>`).join("")
+        : `<div class="phase-note">Sin armas con esos filtros. Prueba con el monstruo del que procede o quita algún filtro.</div>`;
+    };
+    input.addEventListener("input", () => { wsState.q = input.value; render(); });
+    box.querySelectorAll("[data-ws-element]").forEach((c) => c.addEventListener("click", () => {
+      wsState.element = c.dataset.wsElement;
+      box.querySelectorAll("[data-ws-element]").forEach((x) =>
+        x.classList.toggle("active", x.dataset.wsElement === wsState.element));
+      render();
+    }));
+    box.querySelectorAll("[data-ws-toggle]").forEach((c) => c.addEventListener("click", () => {
+      wsState[c.dataset.wsToggle] = !wsState[c.dataset.wsToggle];
+      c.classList.toggle("active", wsState[c.dataset.wsToggle]);
+      render();
+    }));
+    if (!wsState.list) {
+      try {
+        const qs = [missingParam(m.game_id), huntedParam(m.game_id)].filter(Boolean).join("&");
+        const first = store.get(`first:${m.id}`, true) ? "&first=1" : "&first=0";
+        wsState.list = await api(`/api/hunt/${m.id}/weapons?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}`);
+      } catch (err) {
+        results.innerHTML = `<div class="phase-note">No se pudo cargar el buscador: ${esc(err.message)}</div>`;
+        return;
+      }
+    }
+    render();
+  };
+  // «Mi equipo actual»: su armadura con joyas, arma y cigua, persistente por
+  // juego, para compararlo con la recomendada. Selectores buscables por
+  // monstruo de origen o nombre, como el de armas.
+  const equipKey = `equipment:${m.game_id}`;
+  let equip = store.get(equipKey, null) || { weapon_id: null, weapon_decos: [], armor: {}, charm_id: null, charm_decos: [] };
+  let equipCatalog = null;
+  let equipPicker = null; // {type, kind, owner, slotIndex, size, q, onlyOwned}
+  const saveEquip = () => store.set(equipKey, equip);
+  const equipComplete = () => equip.weapon_id
+    && ["head", "chest", "arms", "waist", "legs"].every((k) => equip.armor[k]?.piece_id);
+  const initEquipment = async () => {
+    const box = document.getElementById("my-equipment");
+    if (!box) return;
+    if (!equipCatalog) {
+      try {
+        const qs = [missingParam(m.game_id), huntedParam(m.game_id)].filter(Boolean).join("&");
+        const first = store.get(`first:${m.id}`, true) ? "&first=1" : "&first=0";
+        equipCatalog = await api(`/api/hunt/${m.id}/equipment?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}`);
+      } catch (err) {
+        box.innerHTML = `<div class="missing-panel tex-leather frame-bronze"><div>
+          <div class="eyebrow">Mi equipo actual</div><p>No se pudo cargar el catálogo: ${esc(err.message)}</p></div></div>`;
+        return;
+      }
+      // Si cambió de clase de arma, el arma guardada puede no ser de esta clase.
+      if (equip.weapon_id && !equipCatalog.weapons.some((w) => w.id === equip.weapon_id)) {
+        equip.weapon_id = null; equip.weapon_decos = []; saveEquip();
+      }
+    }
+    const byId = (list, id) => list.find((x) => x.id === id);
+    const decoLabel = (id) => byId(equipCatalog.decorations, id)?.label || "Vacío";
+    const slotChips = (owner, sizes, decos) => (sizes || []).map((size, i) =>
+      `<button class="ws-chip ${decos?.[i] ? "active" : ""}" data-equip-deco="${owner}:${i}:${size}"
+        title="Elegir joya para este hueco">◆${size} ${esc(decoLabel(decos?.[i]))}</button>`).join("");
+    const row = (label, item, meta, picker, owner, sizes, decos) => `<div class="phase ws-item">
+      <div class="ws-head">${item ? iconFrame({ image: item.image, rarity: item.rarity, type: owner === "weapon" ? weapon : null, kind: owner, size: "sm" }) : iconFrame({ kind: owner, size: "sm" })}
+        <div class="ws-main">
+          <div class="alt"><span><b>${esc(label)}:</b> ${item ? esc(item.name_es || item.name) : "<i>sin elegir</i>"}</span>
+            <button class="pick-weapon" data-equip-pick="${picker}">${item ? "Cambiar" : "Elegir"}</button></div>
+          ${meta ? `<div class="phase-note">${meta}</div>` : ""}
+          ${sizes?.length ? `<div class="ws-filters">${slotChips(owner, sizes, decos)}</div>` : ""}
+        </div></div></div>`;
+    const wItem = byId(equipCatalog.weapons, equip.weapon_id);
+    const charmItem = byId(equipCatalog.charms, equip.charm_id);
+    const pieceRow = (kind, label) => {
+      const p = byId(equipCatalog.armor, equip.armor[kind]?.piece_id);
+      return row(label, p, p ? `${esc(p.set_name_es || p.set_name || "")} · DEF ${esc(p.defense)} · ${p.skills.map((s) => `${esc(s.name_es)} ${s.level}`).join(", ") || "sin habilidades"}` : "",
+        `piece:${kind}`, kind, p?.slots, equip.armor[kind]?.decos);
+    };
+    const preset = m.game_id === "world" ? `<button class="mon-chip" data-equip-preset="1"
+      title="Sendero de muerte + Káiser/Velkhana β+ + Cigua salud III">Cargar mi set Káiser/Velkhana β+</button>` : "";
+    box.innerHTML = `<div class="missing-panel tex-leather frame-bronze equip-panel">
+      <div><div class="eyebrow">Mi equipo actual</div>
+        <p>Dile al sistema qué llevas ahora —arma, piezas con sus joyas y cigua— y lo
+        compara con la build recomendada contra ${nm(m)}: suelos, daño estimado y
+        cambios ordenados por impacto. Se guarda en este navegador.</p>
+        <div class="ws-filters">${preset}
+          <button class="mon-chip" data-equip-compare="1" ${equipComplete() ? "" : "disabled"}>Comparar con la recomendada</button>
+          <button class="mon-chip off" data-equip-clear="1">Limpiar</button></div>
+      </div>
+      <div class="equip-rows">
+        ${row("Arma", wItem, wItem ? `ATQ ${esc(wItem.attack)}${wItem.element ? ` · ${esc(wItem.element_es)} ${esc(wItem.element_display)}` : ""} · AFI ${wItem.affinity > 0 ? "+" : ""}${esc(wItem.affinity)}%` : "",
+          "weapon", "weapon", wItem?.slots, equip.weapon_decos)}
+        ${pieceRow("head", "Casco")}${pieceRow("chest", "Peto")}${pieceRow("arms", "Brazales")}
+        ${pieceRow("waist", "Faja")}${pieceRow("legs", "Grebas")}
+        ${row("Cigua", charmItem, charmItem ? charmItem.skills.map((s) => `${esc(s.name_es)} ${s.level}`).join(", ") : "",
+          "charm", "charm", charmItem?.slots, equip.charm_decos)}
+      </div>
+      <div class="equip-picker"></div>
+      <div class="equip-compare"></div>
+    </div>`;
+    const pickerBox = box.querySelector(".equip-picker");
+    const renderPicker = () => {
+      if (!equipPicker) { pickerBox.innerHTML = ""; return; }
+      const p = equipPicker;
+      const q = normQ((p.q || "").trim());
+      let items = [], renderItem = () => "";
+      if (p.type === "weapon") {
+        items = equipCatalog.weapons.filter((w) => !q || w.search_text.includes(q));
+        renderItem = (w) => `<div class="phase ws-item"><div class="ws-head">
+          ${iconFrame({ image: w.image, rarity: w.rarity, type: weapon, size: "sm" })}
+          <div class="ws-main"><div class="alt"><span><b>${esc(w.name_es || w.name)}</b> ${rarTag(w.rarity)}</span>
+            <span class="num">daño est. ${esc(w.power)}</span></div>
+            <div class="row"><span class="stat">ATQ <b>${esc(w.attack)}</b></span>${elem(w.element, w.element_display, w.element_hidden)}${elem(w.element2, w.element2_display)}
+              <span class="stat">AFI <b>${w.affinity > 0 ? "+" : ""}${esc(w.affinity)}%</b></span>${slots(w.slots)}</div>
+            ${w.sharpness ? `<div class="row">${sharpness(w.sharpness)}</div>` : ""}
+            ${w.sources?.length ? `<div class="phase-note">Procede de: ${w.sources.map((s) => esc(s.name_es || s.name)).join(" · ")}</div>` : ""}
+            ${w.craftable ? "" : `<div class="phase-note ws-warn">⚠ Requiere ${w.blockers.map(esc).join(", ")} según tu progreso.</div>`}
+          </div></div>
+          <button class="pick-weapon" data-equip-choose="${w.id}">Esta es mi arma</button></div>`;
+      } else if (p.type === "piece") {
+        items = equipCatalog.armor.filter((x) => x.kind === p.kind && (!q || x.search_text.includes(q)));
+        renderItem = (x) => `<div class="phase ws-item"><div class="ws-head">
+          ${iconFrame({ image: x.image, rarity: x.rarity, kind: x.kind, size: "sm" })}
+          <div class="ws-main"><div class="alt"><span><b>${esc(x.name_es || x.name)}</b> ${rarTag(x.rarity)}</span>
+            <span class="num">DEF ${esc(x.defense)}</span></div>
+            <div class="phase-note">${esc(x.set_name_es || x.set_name || "")} · ${x.skills.map((s) => `${esc(s.name_es)} ${s.level}`).join(", ") || "sin habilidades"} · huecos ${x.slots.join("-") || "ninguno"}</div>
+            ${x.sources?.length ? `<div class="phase-note">Procede de: ${x.sources.map((s) => esc(s.name_es || s.name)).join(" · ")}</div>` : ""}
+          </div></div>
+          <button class="pick-weapon" data-equip-choose="${x.id}">Esta es mi pieza</button></div>`;
+      } else if (p.type === "charm") {
+        items = equipCatalog.charms.filter((x) => !q || x.search_text.includes(q));
+        renderItem = (x) => `<div class="phase ws-item"><div class="alt">
+          <span><b>${esc(x.name_es || x.name)}</b> ${rarTag(x.rarity)}</span>
+          <span class="num">${x.skills.map((s) => `${esc(s.name_es)} ${s.level}`).join(" · ")}</span></div>
+          <button class="pick-weapon" data-equip-choose="${x.id}">Esta es mi cigua</button></div>`;
+      } else if (p.type === "deco") {
+        const owned = getDecos(m.game_id);
+        items = equipCatalog.decorations.filter((d) => d.slot <= p.size
+          && (d.kind === "any" || d.kind === (p.owner === "weapon" ? "weapon" : "armor"))
+          && (!q || d.search_text.includes(q))
+          && (!p.onlyOwned || (owned[d.id] || 0) > 0));
+        renderItem = (d) => `<div class="phase ws-item"><div class="alt">
+          <span><b>${esc(d.label)}</b></span><span class="num">hueco ${esc(d.slot)}${(owned[d.id] || 0) ? ` · tienes ${esc(owned[d.id])}` : ""}</span></div>
+          <button class="pick-weapon" data-equip-choose="${d.id}">Engarzar esta joya</button></div>`;
+      }
+      pickerBox.innerHTML = `<div class="weapon-search">
+        <p class="phase-note">${esc(p.title)} — busca por monstruo, habilidad o nombre.</p>
+        <input class="search ws-q" type="search" placeholder="Buscar…" aria-label="Buscar en el selector" value="${esc(p.q || "")}">
+        ${p.type === "deco" ? `<div class="ws-filters">
+          <button class="ws-chip ${p.onlyOwned ? "active" : ""}" data-equip-owned="1">Solo de mi inventario</button>
+          <button class="ws-chip" data-equip-choose="0">Dejar el hueco vacío</button></div>` : ""}
+        <div class="ws-results">${items.length
+          ? `<div class="phase-note">${items.length} opciones${items.length > 30 ? " · 30 primeras" : ""}</div>` + items.slice(0, 30).map(renderItem).join("")
+          : `<div class="phase-note">Sin resultados con esa búsqueda.</div>`}</div></div>`;
+      const input = pickerBox.querySelector(".ws-q");
+      input.addEventListener("input", () => {
+        p.q = input.value;
+        const pos = input.selectionStart;
+        renderPicker();
+        const next = pickerBox.querySelector(".ws-q");
+        next.focus(); next.setSelectionRange(pos, pos);
+      });
+      pickerBox.querySelector("[data-equip-owned]")?.addEventListener("click", () => {
+        p.onlyOwned = !p.onlyOwned; renderPicker();
+      });
+      pickerBox.querySelectorAll("[data-equip-choose]").forEach((b) =>
+        b.addEventListener("click", () => {
+          const id = parseInt(b.dataset.equipChoose, 10) || null;
+          if (p.type === "weapon") { equip.weapon_id = id; equip.weapon_decos = []; }
+          else if (p.type === "piece") equip.armor[p.kind] = { piece_id: id, decos: [] };
+          else if (p.type === "charm") { equip.charm_id = id; equip.charm_decos = []; }
+          else if (p.type === "deco") {
+            const target = p.owner === "weapon" ? equip.weapon_decos
+              : p.owner === "charm" ? equip.charm_decos
+              : (equip.armor[p.owner] ||= { piece_id: null, decos: [] }).decos;
+            target[p.slotIndex] = id;
+          }
+          saveEquip(); equipPicker = null; initEquipment();
+          if (equipComplete()) runCompare();
+        }));
+    };
+    const runCompare = async () => {
+      const out = box.querySelector(".equip-compare");
+      if (!equipComplete()) {
+        out.innerHTML = `<div class="phase-note">Elige arma y las cinco piezas para comparar.</div>`;
+        return;
+      }
+      out.innerHTML = loader();
+      try {
+        const qs = new URLSearchParams([missingParam(m.game_id), huntedParam(m.game_id),
+          ownedDecosParam(m.game_id)].filter(Boolean).join("&"));
+        const resp = await fetch(`/api/hunt/${m.id}/compare`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            rank, weapon, hr: myRank, first: store.get(`first:${m.id}`, true) ? 1 : 0,
+            missing: qs.get("missing") || "", hunted: qs.get("hunted") || "",
+            owned_decos: qs.get("owned_decos") || "",
+            pinned_weapon_id: pinnedWeaponId, current: equip,
+          }),
+        });
+        const cmp = await resp.json();
+        if (!resp.ok) throw new Error(cmp.detail || `Error ${resp.status}`);
+        const gains = cmp.skill_diffs.filter((d) => d.delta > 0);
+        const losses = cmp.skill_diffs.filter((d) => d.delta < 0);
+        out.innerHTML = `<div class="weapon-search">
+          <h4>Tu equipo frente a la recomendada</h4>
+          <p class="phase-note">Daño estimado: <b>${esc(cmp.current.score)}</b> el tuyo frente a
+            <b>${esc(cmp.recommended.score)}</b> la recomendada (${cmp.delta_pct > 0 ? "+" : ""}${esc(cmp.delta_pct)}%),
+            con las joyas que has indicado. Afinidad estimada ${esc(cmp.current.affinity)}% frente a
+            ${esc(cmp.recommended.affinity)}%. Defensa ${esc(cmp.current.defense)}.</p>
+          ${cmp.floors.map((f) => `<div class="alt"><span>${f.met ? "✓" : "⚠"} ${esc(f.skill_es)} ${esc(f.current)}/${esc(f.floor)}</span>
+            <span class="num">recomendada ${esc(f.recommended)}</span></div>`).join("")}
+          ${cmp.issues.map((i) => `<div class="phase-note ws-warn">${esc(i)}</div>`).join("")}
+          ${cmp.invalid.map((i) => `<div class="phase-note ws-warn">${esc(i)}</div>`).join("")}
+          ${gains.length ? `<p class="phase-note"><b>Ganarías:</b> ${gains.map((d) => `${esc(d.skill_es)} ${d.current}→${d.recommended}`).join(" · ")}</p>` : ""}
+          ${losses.length ? `<p class="phase-note"><b>Perderías:</b> ${losses.map((d) => `${esc(d.skill_es)} ${d.current}→${d.recommended}`).join(" · ")}</p>` : ""}
+          <h4>Cambios recomendados, por impacto</h4>
+          <ol class="equip-changes">${cmp.changes.map((c) =>
+            `<li><span class="ws-chip">${esc({ joya: "Joya", cigua: "Cigua", arma: "Forjar arma", pieza: "Forjar pieza" }[c.kind] || c.kind)}</span> ${esc(c.text)}</li>`).join("")}</ol>
+        </div>`;
+      } catch (err) {
+        out.innerHTML = `<div class="phase-note ws-warn">No se pudo comparar: ${esc(err.message)}</div>`;
+      }
+    };
+    box.querySelectorAll("[data-equip-pick]").forEach((b) => b.addEventListener("click", () => {
+      const [type, kind] = b.dataset.equipPick.split(":");
+      equipPicker = { type, kind, q: "",
+        title: { weapon: "Tu arma", piece: "Tu pieza", charm: "Tu cigua" }[type] };
+      renderPicker();
+      pickerBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }));
+    box.querySelectorAll("[data-equip-deco]").forEach((b) => b.addEventListener("click", () => {
+      const [owner, slotIndex, size] = b.dataset.equipDeco.split(":");
+      equipPicker = { type: "deco", owner, slotIndex: +slotIndex, size: +size, q: "",
+        onlyOwned: isDecoActive(m.game_id), title: `Joya para el hueco de nivel ${size}` };
+      renderPicker();
+      pickerBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }));
+    box.querySelector("[data-equip-compare]")?.addEventListener("click", runCompare);
+    box.querySelector("[data-equip-clear]")?.addEventListener("click", () => {
+      equip = { weapon_id: null, weapon_decos: [], armor: {}, charm_id: null, charm_decos: [] };
+      saveEquip(); equipPicker = null; initEquipment();
+    });
+    box.querySelector("[data-equip-preset]")?.addEventListener("click", () => {
+      const findW = (n) => equipCatalog.weapons.find((w) => w.name === n)?.id || null;
+      const findP = (n) => equipCatalog.armor.find((p) => p.name === n)?.id || null;
+      const findC = (n) => equipCatalog.charms.find((c) => c.name === n)?.id || null;
+      equip = {
+        weapon_id: findW("Death Row"), weapon_decos: [],
+        armor: {
+          head: { piece_id: findP("Kaiser Crown β+"), decos: [] },
+          chest: { piece_id: findP("Rimeguard Mail β+"), decos: [] },
+          arms: { piece_id: findP("Kaiser Vambraces β+"), decos: [] },
+          waist: { piece_id: findP("Kaiser Coil β+"), decos: [] },
+          legs: { piece_id: findP("Rimeguard Greaves β+"), decos: [] },
+        },
+        charm_id: findC("Health Charm III"), charm_decos: [],
+      };
+      saveEquip(); equipPicker = null; initEquipment().then(runCompare);
+    });
+    renderPicker();
+  };
+  const loadBuild = async () => {
+  try {
+    const qs = [missingParam(m.game_id), huntedParam(m.game_id), ownedDecosParam(m.game_id)].filter(Boolean).join("&");
+    const first = store.get(`first:${m.id}`, true) ? "&first=1" : "&first=0";
+    const pinned = pinnedWeaponId ? `&weapon_id=${pinnedWeaponId}` : "";
+    const b = await api(`/api/hunt/${m.id}?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}${pinned}`);
+    const t = b.tier || {};
+    const tierTxt = myRank
+      ? (t.too_low ? `Tu ${rankLbl} ${myRank} no llega a ${RANK_LABEL[rank]} (mínimo ${rankLbl} ${t.min_rank_for_quest}): se muestra el equipo de esa etapa.`
+        : `Con ${rankLbl} ${myRank}: equipo hasta rareza ${t.max_rarity} · ${t.tier_title}.`)
+      : `Mejor equipo disponible en ${RANK_LABEL[rank]} (rareza ${t.max_rarity ?? "máx."}). Indica tu ${rankLbl} para ajustarla.`;
+    const wt = g.weapon_types.find((t) => t.id === weapon);
+    document.getElementById("missing-slot").innerHTML =
+      missingPanel(m.game_id, b.blocked_by_missing || [], b.assumed_not_hunted || []);
+    document.getElementById("hunt-build").innerHTML = `<section class="tier" id="hunt-result">
+      <div class="tier-head tex-leather frame-bronze">
+        <div class="tier-rank"><small>${esc(RANK_LABEL[rank].toUpperCase())}</small><b>${esc(RANK_SHORT[rank])}</b></div>
+        <div><h2>${esc(wt?.name || weapon)} contra ${nm(m)}</h2><p>${esc(tierTxt)}</p></div>
+      </div>${buildHtml(b)}</section>`;
+    initWeaponSearch();
+    document.getElementById("hunt-result").scrollIntoView({ behavior: "smooth" });
+  } catch (err) {
+    document.getElementById("hunt-build").innerHTML = `<div class="empty-state tex-parchment"><h3>Sin build</h3><p>${esc(err.message)}</p></div>`;
+  }
+  };
+  document.getElementById("hunt-build").addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-weapon-pick]");
+    const unpin = e.target.closest("[data-weapon-unpin]");
+    if (!pick && !unpin) return;
+    pinnedWeaponId = pick ? parseInt(pick.dataset.weaponPick, 10) : null;
+    document.getElementById("hunt-build").innerHTML = loader();
+    loadBuild();
+  });
+  initEquipment();
+  loadBuild();
+}
+
+// ------------------------------------------------------------------ mi progreso
+async function viewProgress(gameId) {
+  setNav("progreso");
+  const gs = (await games()).filter((g) => g.has_data);
+  gameId = gs.some((g) => g.id === gameId) ? gameId : gs[0].id;
+  setGameTheme(gameId);
+  const ms = await api(`/api/monsters?game=${encodeURIComponent(gameId)}`);
+  const specials = new Set(SPECIAL_MONSTERS[gameId] || []);
+  const sorted = [...ms].sort((a, b) =>
+    (specials.has(b.name) - specials.has(a.name)) ||
+    (a.name_es || a.name).localeCompare(b.name_es || b.name, "es"));
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], ["Mi progreso"]])}
+    <section class="guild-hero"><div class="eyebrow">Mi progreso</div><h1>¿Qué has cazado ya?</h1>
+      <p>Marca de golpe los monstruos que ya has derrotado. Por defecto los especiales
+      (Safi'jiiva, Alatreon, Fatalis…) se dan por <b>no cazados</b> y su equipo no se
+      recomienda; al marcarlos se desbloquea en cacería y en builds por etapa.
+      Se guarda en este navegador.</p></section>
+    <div class="toolbar"><div class="tabs">${gs.map((g) => `<a class="tab ${g.id === gameId ? "active" : ""}" href="#/progreso/${g.id}">${esc(g.name.replace("Monster Hunter", "MH").replace(":", ""))}</a>`).join("")}</div>
+      <input class="search" id="pq" placeholder="Buscar monstruo…" aria-label="Buscar monstruo"></div>
+    <div class="toolbar progress-actions">
+      <button class="mon-chip" id="p-story">Marcar historia (sin especiales)</button>
+      <button class="mon-chip" id="p-none">Ningún especial</button>
+      <button class="mon-chip" id="p-all">Todos</button>
+      <span class="progress-count" id="p-count"></span>
+    </div>
+    <div class="progress-grid" id="p-list"></div>
+  </div>`;
+  const listEl = document.getElementById("p-list");
+  const countEl = document.getElementById("p-count");
+  const render = () => {
+    const q = document.getElementById("pq").value.toLowerCase();
+    const huntedIds = new Set(getHunted(gameId).map((m) => m.id));
+    countEl.textContent = `${huntedIds.size} cazados de ${sorted.length}`;
+    listEl.innerHTML = sorted
+      .filter((m) => !q || `${m.name} ${m.name_es || ""}`.toLowerCase().includes(q))
+      .map((m) => `<label class="progress-item tex-leather frame-bronze ${specials.has(m.name) ? "special" : ""}">
+        <input type="checkbox" data-progress="${m.id}" ${huntedIds.has(m.id) ? "checked" : ""}>
+        ${m.icon ? img(m.icon) : ""}<span>${esc(m.name_es || m.name)}${specials.has(m.name) ? "<small>Especial</small>" : ""}</span>
+      </label>`).join("") || '<div class="empty-state tex-parchment"><h3>Sin resultados</h3></div>';
+    listEl.querySelectorAll("[data-progress]").forEach((box) => box.addEventListener("change", () => {
+      const m = sorted.find((x) => x.id === +box.dataset.progress);
+      let hunted = getHunted(gameId).filter((x) => x.id !== m.id);
+      if (box.checked) hunted.push({ id: m.id, name: m.name, name_es: m.name_es, icon: m.icon });
+      setHunted(gameId, hunted);
+      countEl.textContent = `${hunted.length} cazados de ${sorted.length}`;
+    }));
+  };
+  const setAll = (pick) => {
+    setHunted(gameId, sorted.filter(pick)
+      .map((m) => ({ id: m.id, name: m.name, name_es: m.name_es, icon: m.icon })));
+    render();
+  };
+  document.getElementById("pq").addEventListener("input", render);
+  document.getElementById("p-story").addEventListener("click", () => setAll((m) => !specials.has(m.name)));
+  document.getElementById("p-none").addEventListener("click", () =>
+    setHunted(gameId, getHunted(gameId).filter((m) => !specials.has(m.name))) || render());
+  document.getElementById("p-all").addEventListener("click", () => setAll(() => true));
+  render();
+}
+
+
+// ------------------------------------------------------------------ mis adornos
+async function viewInventory(gameId) {
+  setNav("inventario");
+  const gs = (await games()).filter((g) => g.has_data);
+  gameId = gs.some((g) => g.id === gameId) ? gameId : gs[0].id;
+  setGameTheme(gameId);
+  const g = gs.find((x) => x.id === gameId);
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], ["Mis adornos"]])}
+    <section class="guild-hero"><div class="eyebrow">Mis adornos</div><h1>¿Qué adornos tienes?</h1>
+      <p>Marca en bloque los adornos de tu caja con sus cantidades. Con el inventario
+      <b>activo</b>, las builds solo usan adornos que tienes de verdad; sin activar se
+      asume un farmeo realista a tu rango. Se guarda en este navegador.</p></section>
+    <div class="toolbar"><div class="tabs">${gs.map((x) => `<a class="tab ${x.id === gameId ? "active" : ""}" href="#/inventario/${x.id}">${esc(x.name.replace("Monster Hunter", "MH").replace(":", ""))}</a>`).join("")}</div>
+      <input class="search" id="dq" placeholder="Buscar adorno o habilidad…" aria-label="Buscar adorno"></div>
+    <div class="toolbar progress-actions">
+      <button class="mon-chip" id="d-toggle"></button>
+      <button class="mon-chip" id="d-common" title="Adornos comunes de nivel 1-2: 3 copias de nivel 1 y 2 de nivel 2">Común</button>
+      <button class="mon-chip" id="d-none" title="Inventario activo sin ningún adorno">Ninguno</button>
+      <button class="mon-chip" id="d-clear" title="Borra cantidades y desactiva el inventario">Limpiar</button>
+      <label class="deco-filter"><input type="checkbox" id="d-owned"> Solo los que tengo</label>
+      <span class="progress-count" id="d-count"></span>
+    </div>
+    <div class="toolbar progress-actions" id="d-slots">
+      ${[0, 1, 2, 3, 4].map((n) => `<button class="mon-chip ${n === 0 ? "" : "off"}" data-slot="${n}">${n === 0 ? "Todos" : `Nivel ${n}`}</button>`).join("")}
+    </div>
+    <div class="deco-grid" id="d-list">${loader()}</div>
+  </div>`;
+  const perExp = await Promise.all(g.expansions.map((e) => api(`/api/decorations?expansion=${encodeURIComponent(e.id)}`)));
+  const byId = new Map();
+  perExp.flat().forEach((d) => byId.set(d.id, d));
+  const decos = [...byId.values()].sort((a, b) =>
+    a.slot - b.slot || (a.name_es || a.name).localeCompare(b.name_es || b.name, "es"));
+  const listEl = document.getElementById("d-list");
+  const countEl = document.getElementById("d-count");
+  const toggleEl = document.getElementById("d-toggle");
+  let slotFilter = 0;
+  const refreshHead = () => {
+    const { kinds, total } = decoSummary(gameId);
+    const active = isDecoActive(gameId);
+    countEl.textContent = `${total} adornos · ${kinds} tipos · inventario ${active ? "ACTIVO" : "sin activar"}`;
+    toggleEl.textContent = active ? "✓ Usando mi inventario" : "Usar mi inventario";
+    toggleEl.classList.toggle("off", !active);
+  };
+  const render = () => {
+    refreshHead();
+    const q = document.getElementById("dq").value.toLowerCase();
+    const onlyOwned = document.getElementById("d-owned").checked;
+    const inv = getDecos(gameId);
+    const items = decos.filter((d) =>
+      (!slotFilter || d.slot === slotFilter) &&
+      (!onlyOwned || (inv[d.id] || 0) > 0) &&
+      (!q || [d.name, d.name_es, ...d.skills.flatMap((x) => [x.name, x.name_es])].join(" ").toLowerCase().includes(q)));
+    listEl.innerHTML = items.length ? items.slice(0, 600).map((d) => {
+      const qty = inv[d.id] || 0;
+      return `<div class="deco-item tex-leather frame-bronze ${qty ? "owned" : ""}">
+        <i class="slot filled lv${d.slot}" data-lv="${d.slot}" style="--jewel:${jewelColor(d.color)}"></i>
+        <div class="deco-info"><div class="pn">${nm(d)} ${d.rarity ? rarTag(d.rarity) : ""}</div>
+          <div class="ps">${d.skills.map((x) => `${esc(x.name_es || x.name)} +${x.level}`).join(" · ")}${d.kind !== "any" ? ` · ${d.kind === "weapon" ? "arma" : "armadura"}` : ""}</div></div>
+        <div class="qty"><button data-dec="${d.id}" aria-label="Quitar uno">−</button>
+          <input type="number" min="0" max="99" inputmode="numeric" value="${qty}" data-qty="${d.id}" aria-label="Cantidad de ${esc(d.name_es || d.name)}">
+          <button data-inc="${d.id}" aria-label="Añadir uno">+</button></div>
+      </div>`;
+    }).join("") : '<div class="empty-state tex-parchment"><h3>Sin resultados</h3></div>';
+  };
+  const setQty = (id, qty) => {
+    const inv = getDecos(gameId);
+    qty = Math.max(0, Math.min(99, qty | 0));
+    if (qty) inv[id] = qty; else delete inv[id];
+    setDecos(gameId, inv);
+    if (qty) setDecoActive(gameId, true);
+    refreshHead();
+  };
+  listEl.addEventListener("click", (e) => {
+    const inc = e.target.closest("[data-inc]"), dec = e.target.closest("[data-dec]");
+    if (!inc && !dec) return;
+    const id = +(inc || dec).dataset[inc ? "inc" : "dec"];
+    const inv = getDecos(gameId);
+    setQty(id, (inv[id] || 0) + (inc ? 1 : -1));
+    const input = listEl.querySelector(`[data-qty="${id}"]`);
+    if (input) input.value = getDecos(gameId)[id] || 0;
+    input?.closest(".deco-item")?.classList.toggle("owned", (getDecos(gameId)[id] || 0) > 0);
+  });
+  listEl.addEventListener("change", (e) => {
+    const input = e.target.closest("[data-qty]");
+    if (input) { setQty(+input.dataset.qty, parseInt(input.value, 10) || 0); render(); }
+  });
+  document.getElementById("dq").addEventListener("input", render);
+  document.getElementById("d-owned").addEventListener("change", render);
+  document.getElementById("d-slots").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-slot]");
+    if (!b) return;
+    slotFilter = +b.dataset.slot;
+    document.querySelectorAll("#d-slots [data-slot]").forEach((x) =>
+      x.classList.toggle("off", +x.dataset.slot !== slotFilter));
+    render();
+  });
+  toggleEl.addEventListener("click", () => { setDecoActive(gameId, !isDecoActive(gameId)); refreshHead(); });
+  document.getElementById("d-common").addEventListener("click", () => {
+    // Supuesto «común»: adornos básicos de nivel 1-2 que cualquiera farmea
+    // sin buscar combinados de nivel 4. Editable después uno a uno.
+    const inv = {};
+    decos.forEach((d) => {
+      if (d.slot > 2) return;
+      if (gameId === "world" && (d.rarity || 0) > 7) return;
+      if (gameId === "wilds" && (d.rarity || 0) > 4) return;
+      inv[d.id] = d.slot === 1 ? 3 : 2;
+    });
+    setDecos(gameId, inv);
+    setDecoActive(gameId, true);
+    render();
+  });
+  document.getElementById("d-none").addEventListener("click", () => {
+    setDecos(gameId, {});
+    setDecoActive(gameId, true);
+    render();
+  });
+  document.getElementById("d-clear").addEventListener("click", () => {
+    setDecos(gameId, {});
+    setDecoActive(gameId, false);
+    render();
+  });
+  render();
+}
+
+function notFound() {
+  $app.innerHTML = `<div class="page"><div class="empty-state tex-parchment"><h3>Rastro perdido</h3><p>Esta página no existe.</p><p><a class="chip key" href="#/">Volver al tablón</a></p></div></div>`;
+}
+
+// ------------------------------------------------------------------ router
+async function route(keepScroll = false) {
+  const y = window.scrollY;
+  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  if (!keepScroll) window.scrollTo({ top: 0, behavior: "instant" });
+  else setTimeout(() => window.scrollTo({ top: y, behavior: "instant" }), 50);
+  try {
+    switch (parts[0]) {
+      case undefined: return await viewHome();
+      case "game": return await viewGame(parts[1], parts[2]);
+      case "build": return await viewBuilds(parts[1], parts[2]);
+      case "arsenal": return await viewArsenal(parts[1], parts[2]);
+      case "armeria": return await viewArmeria(parts[1]);
+      case "adornos": return await viewAdornos(parts[1]);
+      case "caceria": return parts[2] ? await viewMonster(parts[1], +parts[2], parts[3], parts[4]) : await viewHunt(parts[1]);
+      case "progreso": return await viewProgress(parts[1]);
+      case "inventario": return await viewInventory(parts[1]);
+      default: return notFound();
+    }
+  } catch (err) {
+    $app.innerHTML = `<div class="page"><div class="empty-state tex-parchment"><h3>No se pudo cargar</h3><p>${esc(err.message)}</p></div></div>`;
+  }
+}
+window.addEventListener("hashchange", () => route());
+route();
+
+// ------------------------------------------------------------------ brasas de la forja
+(function embers() {
+  const c = document.getElementById("embers");
+  if (!c || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const ctx = c.getContext("2d");
+  let w, h;
+  const ps = [];
+  const resize = () => { w = c.width = innerWidth; h = c.height = innerHeight; };
+  resize(); addEventListener("resize", resize);
+  for (let i = 0; i < 34; i++) ps.push({ x: Math.random() * innerWidth, y: Math.random() * innerHeight, r: Math.random() * 1.6 + 0.4, v: Math.random() * 0.45 + 0.15, d: Math.random() * Math.PI * 2 });
+  (function tick() {
+    ctx.clearRect(0, 0, w, h);
+    for (const p of ps) {
+      p.y -= p.v; p.d += 0.01; p.x += Math.sin(p.d) * 0.3;
+      if (p.y < -10) { p.y = h + 10; p.x = Math.random() * w; }
+      ctx.beginPath(); ctx.fillStyle = `rgba(244,162,97,${0.3 + 0.3 * Math.sin(p.d * 3)})`;
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    }
+    requestAnimationFrame(tick);
+  })();
+})();
