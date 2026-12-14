@@ -10,4 +10,4 @@ __pycache__/
 data/*
 !data/mh_builder.sqlite3
 
-.claude/
+.claude/.claude/
