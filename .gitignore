@@ -5,6 +5,7 @@ __pycache__/
 *.pyc
 
 # Datos generados (se regeneran con: python -m backend.pipeline)
-data/
-
-claude/
+# Excepción: la BD sí va al repo, porque el despliegue en Render la sirve
+# de solo lectura desde dentro de la imagen Docker (ver DESPLIEGUE.md).
+data/*
+!data/mh_builder.sqlite3

@@ -1,0 +1,14 @@
+# Despliegue en Render (plan free) — ver DESPLIEGUE.md para la guía paso a paso.
+services:
+  - type: web
+    name: mh-builder-web
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      # Sin data/images en la imagen: se usan las URLs remotas de la BD.
+      - key: LOCAL_IMAGES
+        value: "0"
+      # PORT lo inyecta Render automáticamente; no hay que definirlo.

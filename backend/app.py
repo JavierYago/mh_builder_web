@@ -51,7 +51,8 @@ def rows(sql, *args):
 
 
 def image(r: dict, key="image_url"):
-    if r.get("image_local"):
+    # Sin data/images (p. ej. Render) se usa la URL remota de la BD.
+    if config.USE_LOCAL_IMAGES and r.get("image_local"):
         return f"/images/{r['image_local']}"
     return r.get(key)
 
@@ -270,7 +271,7 @@ RANKS = ("low", "high", "master")
 def _monster_row(m: dict, weak: dict) -> dict:
     return dict(id=m["id"], game_id=m["game_id"], name=m["name"], name_es=m["name_es"], species=m["species"],
                 ranks=hunt.monster_ranks(m), threats=threats_for(m["name"], json.loads(m["threats"])), threats_source=m["threats_source"],
-                icon=f"/images/{m['icon_local']}" if m.get("icon_local") else m.get("icon_url"),
+                icon=f"/images/{m['icon_local']}" if config.USE_LOCAL_IMAGES and m.get("icon_local") else m.get("icon_url"),
                 weaknesses=weak.get(m["id"], {}), variant_of=m.get("variant_of"), variant_label=m.get("variant_label"),
                 notes=json.loads(m.get("notes") or "[]"))
 

@@ -1,0 +1,14 @@
+# Fuera de la imagen Docker: secretos, entorno y datos pesados.
+.env
+.venv/
+__pycache__/
+*.pyc
+.git/
+.claude/
+tests/
+scripts/
+# Las imágenes locales pesan demasiado para el plan free; en Render se
+# sirven las URLs remotas de la BD (ver DESPLIEGUE.md).
+data/images/
+data/cache/
+*.md

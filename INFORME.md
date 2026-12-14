@@ -637,3 +637,30 @@ Cigua maestra IV, antes que forjar Bergel Vetra o piezas α+.
 - Sin prueba visual en navegador del buscador ni del panel de equipo:
   que Javier busque «Odogaron», fije Sendero de muerte y cargue su set
   con el botón para confirmar que se ve bien.
+
+## Despliegue gratuito en Render (preparado, pendiente de prueba de arranque)
+
+- `Dockerfile` ligero (`python:3.12-slim`, solo `requirements-runtime.txt`:
+  FastAPI, uvicorn, requests, python-dotenv y Pillow para `/thumb`; fuera
+  beautifulsoup4/scrapers, tests y scripts). La BD SQLite de solo lectura
+  (~16 MB) viaja dentro de la imagen; 1 worker para el plan free (512 MB).
+- `.dockerignore`: fuera `.env`, `.venv`, `__pycache__`, `data/images` y
+  `data/cache`. Las imágenes locales no viajan (demasiado peso): en Render
+  se sirven las URLs remotas de la BD. Para ello, `backend/config.py` gana
+  `USE_LOCAL_IMAGES` (variable `LOCAL_IMAGES=0/1` o detección automática de
+  carpeta con archivos) y `backend/app.py` solo usa `/images/...` si está
+  activo; en el PC de Javier nada cambia.
+- `backend/config.py` respeta `PORT` de Render (y escucha en `0.0.0.0`
+  cuando está presente); en local sigue `127.0.0.1:8000`.
+- `render.yaml`: servicio web Docker, plan free, región Frankfurt,
+  `healthCheckPath: /`, `LOCAL_IMAGES=0`.
+- `.gitignore` corregido: `data/*` fuera salvo `data/mh_builder.sqlite3`,
+  que debe ir al repo para que Render tenga datos.
+- `DESPLIEGUE.md`: guía paso a paso en español (GitHub → Blueprint en
+  Render → URL pública), con el aviso de que el plan free duerme tras
+  ~15 min sin visitas y tarda ~1 min en despertar.
+- Pendiente de verificar en el entorno de Javier o con aprobación expresa:
+  arranque con el comando de producción
+  (`uvicorn backend.app:app --host 0.0.0.0 --port $PORT`) y construcción de
+  la imagen Docker; en esta sesión una comprobación de seguridad impidió
+  ejecutar el contenido del proyecto y actualizar `parche_safi.zip`.

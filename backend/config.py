@@ -13,14 +13,29 @@ def _path(name: str, default: str) -> Path:
     return p if p.is_absolute() else ROOT / p
 
 
-APP_HOST = os.getenv("APP_HOST", "127.0.0.1")
-APP_PORT = int(os.getenv("APP_PORT", "8000"))
+# Render (y plataformas similares) inyectan PORT y exigen escuchar en 0.0.0.0.
+# En local, sin PORT, se mantiene 127.0.0.1:8000.
+_RENDER_PORT = os.getenv("PORT")
+APP_HOST = os.getenv("APP_HOST", "0.0.0.0" if _RENDER_PORT else "127.0.0.1")
+APP_PORT = int(_RENDER_PORT or os.getenv("APP_PORT", "8000"))
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 
 DB_PATH = _path("DB_PATH", "data/mh_builder.sqlite3")
 CACHE_DIR = _path("CACHE_DIR", "data/cache")
 IMAGES_DIR = _path("IMAGES_DIR", "data/images")
 FRONTEND_DIR = ROOT / "frontend"
+
+# Imágenes locales (data/images): en el PC de Javier existen y se sirven desde
+# /images. En Render no viajan en la imagen Docker (pesan demasiado), así que
+# se usan las URLs remotas guardadas en la BD. LOCAL_IMAGES=1/0 fuerza el modo;
+# sin variable, se detecta si la carpeta tiene archivos.
+_local_images_env = os.getenv("LOCAL_IMAGES", "").strip().lower()
+if _local_images_env in ("1", "true", "yes"):
+    USE_LOCAL_IMAGES = True
+elif _local_images_env in ("0", "false", "no"):
+    USE_LOCAL_IMAGES = False
+else:
+    USE_LOCAL_IMAGES = IMAGES_DIR.is_dir() and any(IMAGES_DIR.iterdir())
 
 USER_AGENT = os.getenv("SCRAPER_USER_AGENT", "mh-builder-web/1.0")
 SCRAPER_DELAY = float(os.getenv("SCRAPER_DELAY_SECONDS", "0.5"))

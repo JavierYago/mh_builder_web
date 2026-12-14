@@ -1,0 +1,7 @@
+# Solo lo que necesita la web en producción (Render).
+# beautifulsoup4 y los scrapers quedan fuera: son para regenerar datos en local.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+requests>=2.32
+python-dotenv>=1.0
+pillow>=10.0
