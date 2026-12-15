@@ -702,3 +702,15 @@ details.fold[open] > summary h4::after { content: "▾"; }
 .equip-changes { margin: 8px 0; padding-left: 22px; color: var(--muted); font-size: 14px; }
 .equip-changes li { margin: 6px 0; }
 .equip-panel h4 { color: var(--bronze-light); margin: 14px 0 6px; }
+
+/* Mis talismanes: formulario de inventario aleatorio propio */
+.owned-tag { background: #2e5d2e; color: #e6f4d8; }
+.talisman-form-panel { grid-template-columns: 1fr; align-items: start; }
+.talisman-form { display: grid; gap: 8px; margin-top: 10px; max-width: 640px; }
+.talisman-skill-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.talisman-skill-row .search { flex: 1; min-width: 220px; }
+.talisman-form select { padding: 10px 8px; border: 1px solid var(--bronze-dark); background: #0000008c;
+  color: var(--text); font: 600 14px var(--font-data); }
+.talisman-form select:disabled { opacity: .45; }
+.talisman-slots-label { color: var(--muted); font: 700 13px var(--font-data); }
+.talisman-msg { min-height: 18px; margin: 0; color: var(--bronze-light); font: 600 13px var(--font-data); }

@@ -989,3 +989,139 @@ la primera prioridad (oráculo y métricas) y evaluado el resto.
    (Wilds sigue recibiendo contenido; la expansión Ascendance llega en
    2027 según la prensa que trajo Javier) y comprobar la última
    actualización incluida en los scrapers antes de darla por cubierta.
+
+## Corrección posterior 12: inventario de talismanes propios («Mis talismanes»)
+
+Primera entrega del punto 1 de la hoja de ruta (inventario aleatorio propio),
+solo talismanes: **armas Artian/Gogma con rolls y qurious crafting quedan
+para la siguiente entrega, no están implementados.**
+
+### Qué se ha añadido
+
+- **Panel «Mis talismanes»** (`#/talismanes`, en la navegación principal):
+  por juego, guardado en `localStorage`, hasta 20 talismanes con nombre
+  opcional (40 caracteres), hasta 3 habilidades buscadas por su nombre en
+  español de España (selector con buscador sobre `/api/skills/{juego}`,
+  nivel acotado al `max_level` real de la habilidad) y hasta 3 huecos de
+  adorno de nivel 1-4. Añadir, editar y borrar. Un talismán de solo huecos
+  también vale. En las vistas de cacería y de builds por etapa hay un panel
+  resumen con el interruptor, como el de «Mis adornos».
+- **World:** se permite como cigua personalizada opcional. Decisión: encaja
+  sin complicar (mismo pool), pero la UI dice claramente que en World las
+  ciguas son forjables y no hace falta indicarlas.
+- **API:** `owned_talismans` (JSON compacto
+  `[{"name":...,"skills":[[id,nivel],...],"slots":[...]}]`) +
+  `talismans_only=0|1` en `/api/hunt/...`, `/api/builds/...` y en el cuerpo
+  de `/api/hunt/.../compare`. Las habilidades van por id y se validan contra
+  la BD del juego: solo `kind` armor/weapon (fuera bonus de set/grupo y
+  secretos), nivel ≤ `max_level` real, sin habilidad repetida, huecos 1-4,
+  topes de 20 talismanes / 3 habilidades / 3 huecos / 6.000 caracteres, y
+  errores genéricos sin eco de la entrada ni rutas. La clave de caché de
+  builds (cacería y etapas) incluye el inventario normalizado: dos
+  inventarios distintos nunca comparten build, y el orden de la lista no
+  importa.
+- **Optimizador:** los tuyos entran en el pool de amuletos con sus
+  habilidades y huecos reales (siempre compiten, aunque solo aporten
+  huecos; garantía acotada de hasta 8 propios más allá del corte de 24 del
+  pool para no multiplicar el coste en Render free). Sus huecos se rellenan
+  con joyas respetando «Mis adornos» si ese inventario está activo. En la
+  ficha se marcan «TUYO» frente a «ALEATORIO · OBJETIVO» del objetivo de
+  fusión, y la explicación distingue «es uno de los tuyos» de «objetivo de
+  fusión: aún no lo tienes» / «amuleto forjable: no es uno de tus
+  talismanes». «Mi equipo actual» compara contra la recomendada ya con tus
+  talismanes y el cambio sugerido dice si es equipar el tuyo o buscar el
+  objetivo.
+
+### Semántica exacta del interruptor
+
+- **Sin talismanes y sin interruptor:** comportamiento idéntico al anterior
+  (regresión dorada fijada en test: Rise/Malzeno RM 50 espadas dobles,
+  49,41 y misma firma con talismán sintético).
+- **Por defecto (compiten):** tus talismanes se enfrentan al objetivo
+  (sintético de fusión en Rise; amuleto/cigua forjable en Wilds/World) y a
+  igualdad gana el tuyo. Si gana el objetivo, la explicación lo dice y no
+  lo presenta como tuyo.
+- **«Usar solo mis talismanes»:** el pool es solo los tuyos. En Rise, nada
+  de sintéticos; en Wilds y World, nada de amuletos/ciguas de BD (excluye
+  también los forjables, y la UI lo avisa). Sin ninguno indicado, la build
+  va sin talismán y lo explica.
+
+### Limitaciones honestas
+
+- Sin bonus de set/grupo ni habilidades secretas en el talismán (solo
+  armor/weapon): si un roll real los trae, aún no se puede registrar tal
+  cual.
+- El inventario se aplica también a las etapas tempranas de progresión
+  (igual que «Mis adornos»): en una etapa antigua puede salir un talismán
+  mejor del que tenías entonces.
+- «Mi equipo actual» sigue eligiendo tu cigua actual del catálogo forjable,
+  no de «Mis talismanes» (la recomendada contra la que compara sí los usa).
+- Pendiente de la hoja de ruta: rolls de armas Artian/Gogma, qurious
+  crafting, despertar Safi y Kulve aleatoria como entrada del jugador.
+
+### Verificación (corrección posterior 12)
+
+- `tests/test_talismanes.py` (7 tests nuevos): propio fuerte gana con sus
+  huecos 4-2-1 rellenados; huecos propios respetan «Mis adornos» vacío;
+  objetivo gana y se declara no tuyo (Rise sintético y Wilds forjable);
+  «solo los míos» sin sintético ni BD en Rise/Wilds y sin talismán si está
+  vacío; regresión dorada sin inventario idéntica; validación rechaza nivel
+  > `max_level`, hueco 5, 4 huecos, 4 habilidades, 21 talismanes, id de
+  otro juego, bonus de set, nombre largo, etc.; la caché distingue
+  inventarios y el orden no importa.
+- Suite completa: **79 tests en verde** (72 anteriores + 7 nuevos).
+- Matriz de fiabilidad: **90 builds, 0 fallos, 8 avisos** (los de siempre).
+- Arranque local en modo producción (`LOCAL_IMAGES=0`, bajo recurso):
+  portada 200 con «Mis talismanes» en la navegación; cacería Rise/Malzeno
+  con talismán propio por HTTP 200 y el talismán «TUYO» elegido con sus
+  huecos rellenados; nivel imposible → 400 genérico. Sintaxis JS verificada
+  con `node --check`. **Sin prueba visual en el navegador de Javier**: el
+  panel hay que mirarlo al instalar el parche.
+
+## Corrección posterior 13: estados de zonas de golpe (Lavasioth de fuego)
+
+Fallo real de Javier (15-12): contra Lavasioth (agua ★★★, fuego 0★) la build
+de espadas dobles RM 45 recomendaba Rebanadoras Anja II de fuego.
+
+### Causa
+
+`target_of` descartaba todas las filas de zona con sufijo entre paréntesis y
+se quedaba con el estado «normal» sin sufijo. En Lavasioth ese estado es la
+coraza **endurecida** (cabeza: corte 15, fuego 50, agua 15 — el fuego la
+funde, no es debilidad) y el estado **fundido** (cabeza: corte 55, agua 45,
+fuego 0) iba como «Head (Molten)» y se descartaba. Resultado: factor
+elemental fuego 0,233 > agua 0,133 y el fuego ganaba por goleada en el modelo
+(Anja 16,0 de potencia frente a 11,9 de la mejor de agua).
+
+### Corrección general (`backend/hunt.py: combat_hitzones`)
+
+Una fila por parte, eligiendo su estado de combate: estados ablandados
+(`Molten`, `Heated`, `Sharpened`, `White`, `Released`, `Exposed`) mandan
+sobre el estado base, y el base manda sobre estados temporales que inflan o
+endurecen (parte rota, ablandada con la garra, Safi supercrítico, furia,
+carga, barro/nieve, púas negras, deshidratado...). Las partes que solo
+existen en estado temporal no entran si el monstruo ya tiene partes en
+estado de combate; si todas son de estado (variante de Alatreon pasada como
+subconjunto), se quedan. Kulve (fases rayo/hielo), Alatreon (variantes) y
+Safi (sin supercrítico) quedan como estaban; Barroth sigue de fuego (el agua
+80 con barro lava el barro, no es debilidad) y Namielle sigue de fuego.
+
+### Antes / después (Lavasioth, espadas dobles, RM 45, progreso por defecto)
+
+- Antes: Rebanadoras Anja II (fuego 360), potencia 16,0; mejor de agua
+  Cuchillas Jyura II 11,9 (−26 %).
+- Después: **Cuchillas Jyura II (agua 300)**, potencia 24,6, con Ataque de
+  agua en la build y explicación «Arma de Agua: es su mayor debilidad (sus
+  zonas débiles reciben un 38% de ese elemento)». Bergel Vetra (hielo ★★)
+  da 25,4 de potencia bruta (+4 %), pero la regla del 8 % mantiene el
+  elemento ★★★.
+
+### Verificación
+
+- 3 tests nuevos en `tests/test_datos_y_alternativas.py`: Lavasioth nunca
+  fuego y sí agua; invariante sobre **todos** los monstruos de la BD (un
+  elemento 0★ nunca tiene mejor zona elemental que el ★★★); estados
+  inflados fuera (Safi, Barroth) y ablandados dentro (Lavasioth fundido).
+- Lavasioth y Barroth añadidos a la matriz de fiabilidad: **92 builds,
+  0 fallos, 8 avisos** (los de siempre).
+- Suite completa: **82 tests en verde** (79 anteriores + 3 nuevos).

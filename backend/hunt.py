@@ -200,15 +200,52 @@ def load_monster(conn, monster_id: int) -> dict | None:
     return m
 
 
+# Estados en los que la parte está ablandada y es el objetivo real de combate:
+# la coraza fundida de Lavasioth (débil a agua; endurecida, la cabeza recibe
+# fuego 50 porque el fuego la funde, no porque sea débil a fuego), la cola
+# calentada/afilada de los Glavenus, las púas blancas de Nergigante, la segunda
+# fase de Shara Ishvalda y las partes expuestas de Kulve. El resto de sufijos
+# son estados temporales que inflan o endurecen (parte rota, ablandada con la
+# garra, Safi supercrítico, furia, carga, barro/nieve que se lava, púas
+# negras...): no deben dominar el objetivo si existe el estado de combate.
+SOFTENED_STATES = {"Molten", "Heated", "Sharpened", "White", "Released", "Exposed"}
+
+
+def combat_hitzones(hz: list) -> list:
+    """Una fila por parte: el estado de combate de esa parte.
+
+    Antes se descartaban todas las filas con sufijo y se quedaba el estado
+    «normal» sin sufijo. En Lavasioth ese estado es la coraza ENDURECIDA
+    (cabeza: corte 15, fuego 50, agua 15) y el fundido iba entre paréntesis,
+    así que el modelo creía que era débil a fuego (0★) y recomendaba las
+    Anja contra un monstruo débil a agua ★★★. Agrupar por parte y elegir
+    estado evita tanto eso como el extremo contrario (Safi supercrítico o
+    parte rota inflando el daño como si fuera permanente)."""
+    best = {}
+    for h in hz:
+        part = h["part"] or ""
+        if part.endswith(")") and "(" in part:
+            base, state = part.rsplit("(", 1)
+            base, state = base.strip(), state[:-1].strip()
+            rank = 0 if state in SOFTENED_STATES else 2
+        else:
+            base, rank = part, 1
+        if base not in best or rank < best[base][0]:
+            best[base] = (rank, h)
+    rows = list(best.values())
+    # Partes que solo existen en estado temporal (p. ej. «Foreleg+Feet
+    # (Broken)» de Safi) no entran si el monstruo ya tiene partes en estado
+    # de combate; si TODAS son de estado (variante de Alatreon pasada como
+    # subconjunto), se quedan, que son la fase pedida.
+    if any(rank < 2 for rank, _ in rows):
+        rows = [(rank, h) for rank, h in rows if rank < 2]
+    return [h for _, h in rows]
+
+
 def target_of(m: dict, hz: list | None = None, weaknesses: dict | None = None) -> dict:
-    hz = list(hz) if hz is not None else m["hitzones"]
-    # Las variantes de estado (parte rota, Safi'jiiva supercrítico) inflan las zonas de golpe:
-    # promediarlas hacía creer que Safi'jiiva recibe 75% físico / 30% elemental de forma
-    # permanente. Se usan las partes en estado normal si las hay.
-    normal = [h for h in hz if "(" not in (h["part"] or "")]
-    if len(normal) >= 3:
-        hz = normal
-    if m["name"] == "Alatreon" and hz is m["hitzones"]:
+    explicit = hz is not None
+    hz = list(hz) if explicit else m["hitzones"]
+    if m["name"] == "Alatreon" and not explicit:
         # Sin variante pedida: la primera misión («El amanecer de la estrella de la
         # muerte») empieza en estado fuego: débil a hielo. Mezclar fuego/hielo/dragón
         # daba empate hielo=fuego y la explicación decía que su mayor debilidad era
@@ -216,6 +253,7 @@ def target_of(m: dict, hz: list | None = None, weaknesses: dict | None = None) -
         fire_form = [h for h in m["hitzones"] if (h["part"] or "").endswith("(Fire)")]
         if fire_form:
             hz = fire_form
+    hz = combat_hitzones(hz)
     phys = {k: max(_top3(h[k] for h in hz) / 100, 0.15) for k in ("cut", "impact", "shot")}
     elem = {e: _top3(h[e] for h in hz) / 100 for e in ELEMENTS}
     status = {s: STATUS_FACTOR.get(m["weaknesses"].get(("status", s), 1), 0.7)
@@ -1019,6 +1057,20 @@ def _source_monsters(data, weapon: dict) -> list[dict]:
     return out
 
 
+def talisman_cache_key(owned_talismans, talismans_only):
+    """Clave normalizada del inventario de talismanes para la caché de
+    builds: dos inventarios distintos nunca comparten build cacheada; el
+    orden de la lista no importa. None = sin inventario indicado."""
+    if owned_talismans is None and not talismans_only:
+        return None
+    items = tuple(sorted(
+        ((t.get("name") or "").strip(),
+         tuple(sorted((t.get("skills") or {}).items())),
+         tuple(sorted(t.get("slots") or [], reverse=True)))
+        for t in owned_talismans or []))
+    return (items, bool(talismans_only))
+
+
 class HuntService:
     """Calcula builds contra monstruos bajo demanda, con caché en memoria."""
 
@@ -1214,7 +1266,9 @@ class HuntService:
                         current: dict, player_rank: int | None = None,
                         missing: frozenset = frozenset(), owned_decos: dict | None = None,
                         first_hunt: bool = True, hunted: frozenset = frozenset(),
-                        pinned_weapon_id: int | None = None) -> dict | None:
+                        pinned_weapon_id: int | None = None,
+                        owned_talismans: list | None = None,
+                        talismans_only: bool = False) -> dict | None:
         """Compara «Mi equipo actual» (arma, 5 piezas con sus joyas y cigua)
         contra la build recomendada para este monstruo: daño estimado,
         suelos cumplidos o no, habilidades que gana/pierde y cambios
@@ -1226,7 +1280,9 @@ class HuntService:
         m, data, tier, exps, excludes, blocked, target, plan = stage
         recommended = self.build(monster_id, rank, weapon_type, player_rank, missing,
                                  owned_decos, first_hunt, hunted,
-                                 weapon_id=pinned_weapon_id)
+                                 weapon_id=pinned_weapon_id,
+                                 owned_talismans=owned_talismans,
+                                 talismans_only=talismans_only)
         if not recommended:
             return None
         by_id = {w["id"]: w for w in data.weapons}
@@ -1369,9 +1425,17 @@ class HuntService:
         rec_charm = recommended.get("charm")
         if rec_charm and (not charm or charm["id"] != rec_charm["id"]):
             gain = ", ".join(f"{s['name_es']} {s['level']}" for s in rec_charm["skills"])
-            changes.append(dict(kind="cigua", impact=80,
-                text=f"Cambia la cigua a {rec_charm['name_es'] or rec_charm['name']} ({gain}): "
-                     "no exige forjar armadura y es lo que lleva la build recomendada."))
+            if rec_charm.get("owned"):
+                text = (f"Equipa tu talismán «{rec_charm['name_es'] or rec_charm['name']}» "
+                        f"({gain}): ya lo tienes y es lo que lleva la build recomendada.")
+            elif rec_charm.get("synthetic"):
+                text = (f"Busca un talismán objetivo como «{rec_charm['name_es'] or rec_charm['name']}» "
+                        f"({gain}): aún no lo tienes; es el objetivo de fusión de la build "
+                        "recomendada, no una pieza de tu caja.")
+            else:
+                text = (f"Cambia la cigua a {rec_charm['name_es'] or rec_charm['name']} ({gain}): "
+                        "no exige forjar armadura y es lo que lleva la build recomendada.")
+            changes.append(dict(kind="cigua", impact=80, text=text))
         forge = []
         rec_weapon = recommended["weapon"]
         if rec_weapon["id"] != weapon["id"]:
@@ -1418,11 +1482,14 @@ class HuntService:
 
 
     def tier_builds(self, expansion_id: str, weapon_type: str, missing: frozenset,
-                    owned_decos: dict | None = None, hunted: frozenset = frozenset()) -> dict[int, dict]:
+                    owned_decos: dict | None = None, hunted: frozenset = frozenset(),
+                    owned_talismans: list | None = None,
+                    talismans_only: bool = False) -> dict[int, dict]:
         """Builds de todos los escalones de una expansión sin el equipo de los monstruos no cazados.
         -> {sort del escalón: build}"""
         key = ("tiers", expansion_id, weapon_type, missing - hunted, hunted,
-               tuple(sorted(owned_decos.items())) if owned_decos is not None else None)
+               tuple(sorted(owned_decos.items())) if owned_decos is not None else None,
+               talisman_cache_key(owned_talismans, talismans_only))
         with self._key_lock(key):
             hit = self._cache_get(key)
             if hit is not None:
@@ -1443,7 +1510,9 @@ class HuntService:
                 tier["exclude_monsters"] = [n for n in t.get("exclude_monsters") or ()
                                             if by_name.get(n) not in hunted]
                 res = optimizer.optimize(data, tier, allowed, weapon_type, excludes,
-                                         owned_decos=owned_decos)
+                                         owned_decos=owned_decos,
+                                         owned_talismans=owned_talismans,
+                                         talismans_only=talismans_only)
                 if res:
                     out[idx] = optimizer.serialize(data, res)
             self._cache_put(key, out)
@@ -1452,7 +1521,9 @@ class HuntService:
     def build(self, monster_id: int, rank: str, weapon_type: str, player_rank: int | None = None,
               missing: frozenset = frozenset(), owned_decos: dict | None = None,
               first_hunt: bool = True, hunted: frozenset = frozenset(),
-              weapon_id: int | None = None) -> dict | None:
+              weapon_id: int | None = None,
+              owned_talismans: list | None = None,
+              talismans_only: bool = False) -> dict | None:
         """first_hunt (por defecto True): aún no has cazado a este monstruo, así que su
         propio equipo no puede formar parte de la build para derrotarlo por primera vez.
         missing: exclusiones manuales extra (compatibilidad). hunted: especiales que el
@@ -1478,7 +1549,8 @@ class HuntService:
             relevant_hunted = hunted & (defaults | {monster_id})
         key = (monster_id, rank, weapon_type, tier_idx, player_rank, missing - hunted,
                first_hunt, relevant_hunted, weapon_id,
-               tuple(sorted(owned_decos.items())) if owned_decos is not None else None)
+               tuple(sorted(owned_decos.items())) if owned_decos is not None else None,
+               talisman_cache_key(owned_talismans, talismans_only))
         with self._key_lock(key):
             hit = self._cache_get(key)
             if hit is not None:
@@ -1524,7 +1596,9 @@ class HuntService:
                     pres = optimizer.optimize(
                         data, tier, exps, weapon_type, excludes, target=ptarget,
                         adjust=_adjuster(m["game_id"], ptarget, weapon_type, m["name"], plan),
-                        owned_decos=owned_decos, element=phase["element"])
+                        owned_decos=owned_decos, element=phase["element"],
+                        owned_talismans=owned_talismans,
+                        talismans_only=talismans_only)
                     if not pres:
                         continue
                     pbuild = optimizer.serialize(data, pres)
@@ -1543,14 +1617,18 @@ class HuntService:
             if not phase_builds or res is None:
                 res = optimizer.optimize(data, tier, exps, weapon_type, excludes, target=target,
                                          adjust=_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
-                                         owned_decos=owned_decos)
+                                         owned_decos=owned_decos,
+                                         owned_talismans=owned_talismans,
+                                         talismans_only=talismans_only)
             if weapon_id is not None:
                 # Arma fijada por el jugador: manda sobre la recomendada (y
                 # sobre el elemento forzado de la fase principal). El panel de
                 # fases sigue mostrando la recomendación por fase.
                 res = optimizer.optimize(data, tier, exps, weapon_type, excludes, target=target,
                                          adjust=_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
-                                         owned_decos=owned_decos, weapon_id=weapon_id)
+                                         owned_decos=owned_decos, weapon_id=weapon_id,
+                                         owned_talismans=owned_talismans,
+                                         talismans_only=talismans_only)
             if not res:
                 return None
             build = optimizer.serialize(data, res)

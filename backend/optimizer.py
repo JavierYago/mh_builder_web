@@ -360,6 +360,34 @@ def rise_talismans(data, weights: dict, tier: dict) -> list[dict]:
     return out
 
 
+def owned_charms(data, owned_talismans) -> list[dict]:
+    """Talismanes/ciguas propios del jugador («Mis talismanes») como amuletos
+    del pool. Entrada ya validada por la API: [{name, skills: {nombre
+    interno: nivel}, slots: [niveles]}]. Se deduplican idénticos en
+    habilidades+huecos (conservar el primer nombre) y la clave es
+    determinista por contenido, para firma y caché estables."""
+    out, seen = [], set()
+    for t in owned_talismans or []:
+        skills = {n: int(l) for n, l in (t.get("skills") or {}).items() if n in data.skill_by_name}
+        slots = [int(x) for x in (t.get("slots") or []) if 1 <= int(x) <= 4][:3]
+        sig = (tuple(sorted(skills.items())), tuple(sorted(slots, reverse=True)))
+        if sig in seen or (not skills and not slots):
+            continue
+        seen.add(sig)
+        label = " · ".join(f"{data.skill_es(n)} {lv}" for n, lv in skills.items())
+        name = (t.get("name") or "").strip()
+        out.append(dict(
+            id=None,
+            key="OWN:" + ",".join(f"{n}:{lv}" for n, lv in sorted(skills.items()))
+                + "|" + "-".join(str(x) for x in sorted(slots, reverse=True)),
+            name=name or f"Your talisman ({label})",
+            name_es=name or (f"Tu talismán: {label}" if label else "Tu talismán (solo huecos)"),
+            rarity=None, skills=skills, slots=sorted(slots, reverse=True),
+            synthetic=False, owned=True,
+            method="Tuyo: de tu inventario «Mis talismanes»"))
+    return out
+
+
 # Afinidad que aporta cada nivel (World/Iceborne; aproximación válida en Rise/Wilds).
 # Punto débil se valora como zona ablandada (50): es como se juega con garra en Iceborne.
 AFFINITY_PER_LEVEL = {
@@ -745,7 +773,8 @@ def _gate_weights(weights: dict, weapon: dict) -> dict:
 
 def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str, excludes: list[str],
              target: dict | None = None, adjust=None, owned_decos: dict | None = None,
-             element: str | None = None, weapon_id: int | None = None):
+             element: str | None = None, weapon_id: int | None = None,
+             owned_talismans: list | None = None, talismans_only: bool = False):
     """target: monstruo objetivo (ver weapon_power). adjust(weights, weapon) -> weights: ajuste de pesos.
     owned_decos: {id_de_adorno: cantidad} del jugador. Si se pasa, SOLO se usan esos adornos
     y nunca más copias de las que tiene (antes se asumía inventario infinito de combinados
@@ -758,7 +787,13 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
     exija un monstruo que según «Mi progreso» aún no ha cazado (o sea Taroth
     aleatoria), se usa igualmente y es hunt.build quien avisa del supuesto;
     nunca se sustituye en silencio por otra. Solo devuelve None si el arma
-    no existe en este juego/clase."""
+    no existe en este juego/clase.
+    owned_talismans: talismanes propios validados (ver owned_charms). Sin
+    talismans_only compiten contra el objetivo (sintético de Rise o amuleto
+    forjable de Wilds/World) y a igualdad gana el tuyo. Con talismans_only
+    el pool es SOLO los tuyos: ningún sintético ni amuleto de BD, y si no
+    hay ninguno la build va sin talismán. Sin inventario ni interruptor,
+    el comportamiento es exactamente el de siempre."""
     tier = dict(tier, blocked=data.blocked(tier))
     if weapon_id is not None:
         weapons = [w for w in data.weapons if w["weapon_type_id"] == weapon_type
@@ -851,6 +886,11 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
             f"(máx. {total_combined} combinados de nivel 4 sin repetir el mismo, y adornos "
             "raros de nivel 1-2 con copias limitadas). "
             "Si tienes menos, indica tu inventario para una build montable con lo tuyo.")
+    my_charms = owned_charms(data, owned_talismans)
+    if talismans_only and not my_charms:
+        assumptions.append(
+            "«Usar solo mis talismanes» está activo pero no has indicado "
+            "ninguno: la build va sin talismán/cigua.")
     best = None
     deadline = time.monotonic() + config.BUILD_BUDGET_SECONDS if config.BUILD_BUDGET_SECONDS else None
     for power, share, color, w in picks:
@@ -865,7 +905,15 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
             weights = adjust(weights, w)
         weapon_floors = dict(floors)
         weapon_floors.update(weights.pop("_floors", {}) or {})
-        charm_pool = rise_talismans(data, weights, tier) if data.game == "rise" else charms
+        base_pool = rise_talismans(data, weights, tier) if data.game == "rise" else charms
+        if talismans_only:
+            charm_pool = my_charms
+        elif my_charms:
+            # Los tuyos primero: la ordenación estable del pool les da el
+            # empate frente a un objetivo equivalente.
+            charm_pool = my_charms + base_pool
+        else:
+            charm_pool = base_pool
         result = _optimize_armor(data, w, weights, armor, decos, charm_pool, owned_decos,
                                  elem_share=share, floors=weapon_floors, deco_limits=deco_limits,
                                  deadline=deadline)
@@ -888,6 +936,8 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
     best["target"] = target
     best["blocked"] = tier["blocked"]
     best["owned_decos"] = owned_decos
+    best["owned_talismans"] = len(my_charms)
+    best["talismans_only"] = bool(talismans_only)
     best["assumptions"] = assumptions
     return best
 
@@ -1023,7 +1073,10 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
     if charms:
         def _charm_slots(c):
             return sum(armor_slotv[x] * 0.45 for x in c.get("slots") or []) if c else 0
-        pool = [c for c in charms if any(weights.get(n, 0) > 0 for n in c["skills"])]
+        # Los tuyos entran siempre (aunque sus habilidades no pesen para esta
+        # arma o solo aporten huecos): si el jugador los indicó, compiten.
+        pool = [c for c in charms if c.get("owned")
+                or any(weights.get(n, 0) > 0 for n in c["skills"])]
         pool.sort(key=lambda c: -(sum(weights.get(n, 0) * l for n, l in c["skills"].items())
                                   + _charm_slots(c)))
         keep = pool[:24]
@@ -1031,6 +1084,13 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
         for c in pool[24:]:
             if any(n in (floors or {}) for n in c["skills"]) and c["id"] not in keep_ids:
                 keep.append(c)
+        # Garantía acotada: hasta 8 talismanes propios más allá del corte de
+        # 24 (los mejores por valor lineal), para que un inventario grande
+        # no multiplique el coste del haz en Render free.
+        kept_keys = {(c.get("key") or c["id"]) for c in keep}
+        extras = [c for c in pool if c.get("owned")
+                  and (c.get("key") or c["id"]) not in kept_keys][:8]
+        keep.extend(extras)
         useful_charms = [(c, tuple(c["skills"].items()), _charm_slots(c),
                          scorer.prepare_additions(c["skills"].items())) for c in keep]
         useful_charms.append((None, (), 0.0, ()))
@@ -1542,7 +1602,8 @@ def required_monsters(data: GameData, result: dict) -> list[dict]:
     """Monstruos que hay que haber cazado para forjar el arma, las armaduras y el amuleto de la build."""
     groups = set()
     items = [result["weapon"], *[p for p in result["pieces"] if p]]
-    if result.get("charm") and not result["charm"].get("synthetic"):
+    if result.get("charm") and not result["charm"].get("synthetic") \
+            and not result["charm"].get("owned"):
         items.append(result["charm"])
     for it in items:
         groups.update(it.get("requires") or [])
@@ -1630,7 +1691,8 @@ def serialize(data: GameData, result: dict) -> dict:
         armor=pieces,
         charm=dict(id=charm["id"], name=charm["name"], name_es=charm["name_es"], rarity=charm["rarity"],
                    skills=[dict(name=n, name_es=data.skill_es(n), level=l) for n, l in charm["skills"].items()],
-                   slots=charm.get("slots") or [], synthetic=bool(charm.get("synthetic")), method=charm.get("method"))
+                   slots=charm.get("slots") or [], synthetic=bool(charm.get("synthetic")),
+                   owned=bool(charm.get("owned")), method=charm.get("method"))
         if charm else None,
         decorations=decos, skills=skills, set_bonuses=bonuses,
         floors=[dict(name=n, name_es=data.skill_es(n), floor=_floor_spec(spec)[0],
@@ -1684,10 +1746,33 @@ def _explain(data, result, skills):
         out.append(f"Set mixto de {len(sets)} armaduras distintas: cada pieza se elige por lo que aporta, "
                    "no por completar un set.")
     ch = result.get("charm")
-    if ch and ch.get("synthetic"):
-        out.append(f"Talismán: en Rise son aleatorios (Crisol de fusión). Se propone uno realista para esta etapa "
+    n_owned = result.get("owned_talismans") or 0
+    only = result.get("talismans_only")
+    if ch and ch.get("owned"):
+        detail = ", ".join(f"{data.skill_es(n)} {l}" for n, l in ch["skills"].items()) or "solo huecos"
+        out.append(f"Talismán: es uno de los tuyos («{ch['name_es']}»: {detail}, huecos "
+                   f"{'-'.join(str(x) for x in ch.get('slots') or []) or 'ninguno'}), de tu "
+                   "inventario «Mis talismanes»"
+                   + ("; con «Usar solo mis talismanes» activo no se ha considerado ningún otro."
+                      if only else
+                      "; compite contra el objetivo de farmeo/forja y gana con lo que ya tienes."))
+    elif ch and ch.get("synthetic"):
+        out.append(f"Talismán objetivo de fusión: en Rise son aleatorios (Crisol de fusión) y este "
+                   f"aún no lo tienes; es un objetivo realista para esta etapa "
                    f"({', '.join(f'{data.skill_es(n)} {l}' for n, l in ch['skills'].items())}, huecos "
-                   f"{'-'.join(str(x) for x in ch['slots']) or 'ninguno'}); si consigues uno mejor, úsalo.")
+                   f"{'-'.join(str(x) for x in ch['slots']) or 'ninguno'})"
+                   + (f". Supera a tus {n_owned} talismán(es) indicados; si quieres montar solo "
+                      "con los tuyos, activa «Usar solo mis talismanes»." if n_owned else
+                      "; si consigues uno mejor, úsalo e indícalo en «Mis talismanes»."))
+    elif ch and n_owned:
+        # Amuleto/cigua forjable de BD (Wilds/World) ganando a los propios.
+        out.append(f"Amuleto forjable: «{ch['name_es'] or ch['name']}» no es uno de tus "
+                   f"talismanes; supera a los {n_owned} que has indicado. Si quieres montar "
+                   "solo con los tuyos, activa «Usar solo mis talismanes» "
+                   "(eso excluye también los amuletos forjables).")
+    elif only and n_owned and not ch:
+        out.append("Talismán: con «Usar solo mis talismanes» ninguno de los tuyos "
+                   "aportaba a esta build, así que va sin talismán.")
     granted, _ = Scorer(data, result["weights"], w, elem_share=result.get("share", 0.0)).bonus_effects(result["bonus_counts"])
     if granted:
         out.append("Bonificaciones de set activas: " + ", ".join(dict.fromkeys(data.skill_es(g) for g in granted)) + ".")

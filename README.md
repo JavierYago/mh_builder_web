@@ -12,7 +12,8 @@ raros que no tienes. Esta aplicación recomienda **la mejor build según su mode
 que puedes montar en cada momento del juego** (con el gap de búsqueda
 medido contra un oráculo exacto: ver «¿Cuánto se equivoca el beam
 search?» abajo), según tu rango, los monstruos que ya
-has cazado («Mi progreso») y tu inventario real de adornos («Mis adornos»),
+has cazado («Mi progreso»), tu inventario real de adornos («Mis adornos»)
+y tus talismanes aleatorios («Mis talismanes»),
 para *Monster Hunter World (Iceborne)*, *Rise (Sunbreak)* y *Wilds*, con la
 interfaz y los nombres del juego en español de España. Cada recomendación
 se explica: por qué esa arma y no la alternativa, qué permutación de
@@ -224,10 +225,13 @@ the tier's MR.
 ### Known limitations
 
 * Progression tiers are mapped by rarity per rank milestone (see `backend/catalog.py`), not per individual item unlock.
-* Random-roll gear is excluded from recommendations (Kulve Taroth weapons, Wilds random charms).
-* Rise/Sunbreak talismans are random (Melding Pot), so each build proposes a realistic *target* talisman for its
-  stage (`rise_talismans` in `optimizer.py`): 1-2 useful skills capped by stage and by the skill's decoration size,
-  plus typical slots (filled with decorations). It is flagged as "ALEATORIO" in the UI; none in Low Rank.
+* Random-roll weapons are still excluded from recommendations (Kulve Taroth weapons; Artian/Gogma
+  rolls and qurious crafting are the next roadmap step, not implemented yet).
+* Rise/Sunbreak and Wilds talismans are random, so each build proposes a realistic *target*
+  talisman for its stage (`rise_talismans` in `optimizer.py` for Rise; craftable charms in
+  Wilds) **unless you register your own** in **Mis talismanes** (see below). A target is
+  flagged "ALEATORIO · OBJETIVO" in the UI and the explanation says you do not own it yet;
+  yours is flagged "TUYO". None in Rise Low Rank unless you register one.
 * Rise rampage slots/decorations are not used by the optimizer.
 
 ### Progression assumptions and owned decorations
@@ -246,6 +250,24 @@ the tier's MR.
   for an empty box) and only those jewels, and that many copies, are used. Without it, the
   optimizer assumes a realistic farmed jewel box for the rank (limited level-4 combinations,
   no repeats, rare level 1-2 jewels capped) and says so in the build notes.
+* Owned random talismans: the **Mis talismanes** panel (top nav) stores your real talismans
+  per game in `localStorage` (optional name, up to 3 skills searched by their Spanish name
+  with level capped at the skill's real `max_level`, up to 3 decoration slots of level 1-4;
+  edit/delete; max 20 per game). Hunt mode, tier builds and "Mi equipo actual" comparison send
+  `owned_talismans=[{"name":...,"skills":[[skill_id,level],...],"slots":[...]}]` plus
+  `talismans_only=0|1`; the API validates skill ids/kind/levels/slots against the game's
+  database with generic errors, and the build cache key includes the inventory. Semantics:
+  by default your talismans **compete** against the farming/crafting target (ties go to
+  yours; if the target wins, the explanation says so and never presents it as yours). With
+  **"Usar solo mis talismanes"** the optimizer may only use yours — no Rise synthetic target
+  and, in Wilds/World, no craftable charm either; with none registered the build simply has
+  no talisman. In World charms are craftable, so registering one is optional (a custom charm
+  you want to pin). Your talisman's slots are filled with decorations respecting **Mis
+  adornos** when that inventory is active. Without any talisman registered and the switch
+  off, builds are byte-for-byte the previous behaviour (golden regression test). Limitations:
+  set/group-bonus and secret skills cannot be registered (only armor/weapon skills), the
+  inventory also applies to early progression tiers (like owned decorations), and "Mi equipo
+  actual" still picks its current charm from the craftable catalogue, not from your talismans.
 * Monster-specific defense: status resistances are hard floors in High/Master Rank where the
   monster demands them (Blast Resistance 3 vs Raging Brachydios, Fire Resistance 3 vs Kulve
   Taroth, Dragon Resistance 3 vs Alatreon, Thunder Resistance 3 vs Rajang, poison/paralysis/

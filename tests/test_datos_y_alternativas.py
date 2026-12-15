@@ -107,6 +107,53 @@ class AlternativasTest(unittest.TestCase):
         self.assertGreaterEqual(levels.get("Health Boost", 0), 3)
         self.assertGreaterEqual(levels.get("Partbreaker", 0), 3)
 
+    def test_lavasioth_nunca_fuego_es_agua(self):
+        # Fallo de Javier (15-12): Lavasioth débil a agua ★★★, fuego 0★, y
+        # salían las Rebanadoras Anja II de fuego. Causa: el estado sin sufijo
+        # es la coraza endurecida (cabeza fuego 50: el fuego la FUNDE) y el
+        # fundido (agua 45, corte 55) iba entre paréntesis y se descartaba.
+        b = self.hunt_build("Lavasioth")
+        self.assertNotEqual(b["weapon"]["element"], "Fire", b["weapon"])
+        self.assertEqual(b["weapon"]["element"], "Water", b["weapon"])
+        self.assertTrue(any("Arma de Agua" in e for e in b["explanation"]),
+                        b["explanation"])
+
+    def test_estados_de_zona_no_invierten_el_elemento(self):
+        # Invariante general: un elemento 0★ nunca puede tener mejor zona
+        # elemental que el elemento ★★★ del monstruo (era el síntoma de
+        # mezclar estados: Lavasioth fuego 23% > agua 13%).
+        for mid, name, game in self.conn.execute(
+                "SELECT id, name, game_id FROM monsters"):
+            m = hunt.load_monster(self.conn, mid)
+            if not m["hitzones"]:
+                continue
+            t = hunt.target_of(m)
+            weak = t["weaknesses"]
+            if max(weak.values(), default=0) < 3:
+                continue
+            top = max(t["elem"][e] for e, s in weak.items()
+                      if s == max(weak.values()))
+            for e, s in weak.items():
+                if s == 0:
+                    self.assertLessEqual(t["elem"][e], top, (game, name, e))
+
+    def test_estados_inflados_fuera_y_ablandados_dentro(self):
+        # Safi supercrítico y Barroth con barro (agua 80: lava el barro, no
+        # es debilidad) no dominan; Lavasioth fundido sí es el objetivo.
+        def target(name):
+            mid = self.conn.execute(
+                "SELECT id FROM monsters WHERE name=? AND game_id='world'",
+                (name,)).fetchone()[0]
+            return hunt.target_of(hunt.load_monster(self.conn, mid))
+        safi = target("Safi'jiiva")
+        self.assertLess(safi["best_phys"]["cut"], 50, safi)  # no 75 supercrítico
+        barroth = target("Barroth")
+        self.assertEqual(barroth["elem"]["water"], 0, barroth)
+        self.assertGreater(barroth["elem"]["fire"], barroth["elem"]["water"])
+        lavasioth = target("Lavasioth")
+        self.assertGreater(lavasioth["elem"]["water"], 0.3, lavasioth)
+        self.assertLess(lavasioth["elem"]["fire"], lavasioth["elem"]["water"])
+
 
 if __name__ == "__main__":
     unittest.main()

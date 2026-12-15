@@ -44,7 +44,10 @@ HUNT_CASES = [
         "Nightshade Paolumu", "Blackveil Vaal Hazak", "Namielle", "Velkhana",
         "Zinogre", "Stygian Zinogre", "Ebony Odogaron", "Brachydios", "Tigrex",
         "Brute Tigrex", "Shrieking Legiana", "Seething Bazelgeuse",
-        "Savage Deviljho", "Scarred Yian Garuga", "Acidic Glavenus"]],
+        "Savage Deviljho", "Scarred Yian Garuga", "Acidic Glavenus",
+        # Estados de coraza: Lavasioth fundido (agua) y Barroth con barro
+        # (el agua lava el barro, no es su debilidad) no deben invertir el elemento
+        "Lavasioth", "Barroth"]],
     # World RM 45 otras armas
     ("world", "Safi'jiiva", "master", "great-sword", 45),
     ("world", "Raging Brachydios", "master", "hammer", 45),

@@ -207,6 +207,77 @@ def _owned_decos(param: str) -> dict | None:
     return out
 
 
+# «Mis talismanes»: inventario aleatorio propio (Rise/Wilds; en World, cigua
+# personalizada opcional). Viaja como JSON compacto en la query:
+#   owned_talismans=[{"name":"...","skills":[[id_habilidad,nivel],...],
+#                     "slots":[2,1]}, ...]&talismans_only=0|1
+# Las habilidades van por id y se validan contra la BD del juego (nada de
+# nombres libres): kind armor/weapon (fuera bonus de set/grupo y secretos),
+# nivel <= max_level real, hasta 3 habilidades y 3 huecos (1-4) por
+# talismán, hasta 20 talismanes. Errores genéricos, sin eco de la entrada.
+_MAX_TALISMANS = 20
+_skill_catalog: dict[str, dict] = {}
+
+
+def _talisman_skills(game_id: str) -> dict:
+    if game_id not in _skill_catalog:
+        _skill_catalog[game_id] = {
+            r["id"]: r for r in rows(
+                "SELECT id, name, max_level, kind FROM skills WHERE game_id=?", game_id)}
+    return _skill_catalog[game_id]
+
+
+def _owned_talismans(param, game_id: str) -> list | None:
+    """None = sin inventario indicado (comportamiento de siempre).
+    [] = inventario indicado pero vacío (con talismans_only: sin talismán)."""
+    if param is None or (isinstance(param, str) and not param.strip()):
+        return None
+    bad = HTTPException(400, "Lista de talismanes no válida")
+    if isinstance(param, str):
+        if len(param) > 6000:
+            raise bad
+        try:
+            data = json.loads(param)
+        except ValueError:
+            raise bad
+    else:
+        data = param
+    if not isinstance(data, list) or len(data) > _MAX_TALISMANS:
+        raise bad
+    catalog = _talisman_skills(game_id)
+    out = []
+    for item in data:
+        if not isinstance(item, dict) or not set(item) <= {"name", "skills", "slots"}:
+            raise bad
+        name = item.get("name") or ""
+        if not isinstance(name, str) or len(name) > 40 \
+                or any(ord(c) < 32 for c in name):
+            raise bad
+        skills_in, slots_in = item.get("skills") or [], item.get("slots") or []
+        if not isinstance(skills_in, list) or len(skills_in) > 3 \
+                or not isinstance(slots_in, list) or len(slots_in) > 3:
+            raise bad
+        skills, seen = {}, set()
+        for pair in skills_in:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2 \
+                    or type(pair[0]) is not int or type(pair[1]) is not int:
+                raise bad
+            sk = catalog.get(pair[0])
+            if sk is None or sk["kind"] not in ("armor", "weapon") \
+                    or pair[0] in seen \
+                    or not 1 <= pair[1] <= (sk["max_level"] or 1):
+                raise bad
+            seen.add(pair[0])
+            skills[sk["name"]] = pair[1]
+        if any(type(x) is not int or not 1 <= x <= 4 for x in slots_in):
+            raise bad
+        if not skills and not slots_in:
+            raise bad
+        out.append(dict(name=name.strip(), skills=skills,
+                        slots=sorted(slots_in, reverse=True)))
+    return out
+
+
 _remote_by_local = None
 
 
@@ -242,7 +313,9 @@ def _fix_images(obj):
 
 @app.get("/api/builds/{expansion_id}/{weapon_type}")
 def builds(expansion_id: str, weapon_type: str, missing: str = Query("", max_length=600),
-           owned_decos: str = Query("", max_length=12000), hunted: str = Query("", max_length=600)):
+           owned_decos: str = Query("", max_length=12000), hunted: str = Query("", max_length=600),
+           owned_talismans: str = Query("", max_length=6000),
+           talismans_only: int = Query(0, ge=0, le=1)):
     exp = _expansion(expansion_id)
     tiers = rows("SELECT * FROM progression_tiers WHERE expansion_id=? ORDER BY sort", expansion_id)
     if not rows("SELECT 1 FROM weapon_types WHERE id=?", weapon_type):
@@ -250,8 +323,12 @@ def builds(expansion_id: str, weapon_type: str, missing: str = Query("", max_len
     miss = _missing(missing)
     hunted_ids = _missing(hunted)  # «Mi progreso»: especiales ya cazados, desbloquean equipo
     owned = _owned_decos(owned_decos)
-    if miss or hunted_ids or owned is not None:  # recálculo a demanda con el perfil del jugador
-        by_sort = _hunt.tier_builds(expansion_id, weapon_type, miss, owned, hunted_ids)
+    talismans = _owned_talismans(owned_talismans, exp["game_id"])
+    if miss or hunted_ids or owned is not None or talismans is not None or talismans_only:
+        # recálculo a demanda con el perfil del jugador
+        by_sort = _hunt.tier_builds(expansion_id, weapon_type, miss, owned, hunted_ids,
+                                    owned_talismans=talismans,
+                                    talismans_only=bool(talismans_only))
         data = {t["id"]: by_sort[t["sort"]] for t in tiers if t["sort"] in by_sort}
     else:
         data = {r["tier_id"]: _fix_images(json.loads(r["data"])) for r in rows(
@@ -411,17 +488,25 @@ def hunt_build(monster_id: int = Path(..., ge=1, le=100000), rank: str = Query(.
                hr: int | None = Query(None, ge=1, le=999), missing: str = Query("", max_length=600),
                first: int = Query(1, ge=0, le=1), owned_decos: str = Query("", max_length=12000),
                hunted: str = Query("", max_length=600),
-               weapon_id: int | None = Query(None, ge=1, le=1000000)):
+               weapon_id: int | None = Query(None, ge=1, le=1000000),
+               owned_talismans: str = Query("", max_length=6000),
+               talismans_only: int = Query(0, ge=0, le=1)):
     if rank not in RANKS:
         raise HTTPException(400, "Rango no válido")
     if not rows("SELECT 1 FROM weapon_types WHERE id=?", weapon):
         raise HTTPException(404, "Tipo de arma desconocido")
     miss = _missing(missing)
+    game_row = rows("SELECT game_id FROM monsters WHERE id=?", monster_id)
+    if not game_row:
+        raise HTTPException(404, "Monstruo desconocido")
+    talismans = _owned_talismans(owned_talismans, game_row[0]["game_id"])
     # Por defecto: especiales no cazados y primera cacería (first=1). hunted («Mi
     # progreso») desbloquea el equipo de los especiales que el jugador sí ha derrotado;
     # missing sigue valiendo como exclusión manual extra por compatibilidad.
     build = _hunt.build(monster_id, rank, weapon, hr, miss, _owned_decos(owned_decos),
-                        bool(first), _missing(hunted), weapon_id=weapon_id)
+                        bool(first), _missing(hunted), weapon_id=weapon_id,
+                        owned_talismans=talismans,
+                        talismans_only=bool(talismans_only))
     if not build:
         raise HTTPException(404, "No hay build para ese monstruo, rango y arma")
     game = rows("SELECT game_id FROM monsters WHERE id=?", monster_id)[0]["game_id"]
@@ -474,7 +559,8 @@ async def hunt_compare(request: Request, monster_id: int = Path(..., ge=1, le=10
     """Compara «Mi equipo actual» contra la build recomendada.
 
     Cuerpo JSON: {rank, weapon, hr, missing, hunted, first, owned_decos,
-    pinned_weapon_id, current: {weapon_id, weapon_decos, armor: {head:
+    owned_talismans, talismans_only, pinned_weapon_id,
+    current: {weapon_id, weapon_decos, armor: {head:
     {piece_id, decos: [ids]}, ...}, charm_id, charm_decos}}"""
     try:
         body = await request.json()
@@ -503,16 +589,23 @@ async def hunt_compare(request: Request, monster_id: int = Path(..., ge=1, le=10
                 not isinstance(e, dict) or not _id_list(e.get("decos") or [])
                 for e in armor_in.values()):
         raise HTTPException(400, "Equipo actual no válido")
-    for field, cap in (("missing", 600), ("hunted", 600), ("owned_decos", 12000)):
+    for field, cap in (("missing", 600), ("hunted", 600), ("owned_decos", 12000),
+                       ("owned_talismans", 6000)):
         if len(str(body.get(field) or "")) > cap:
             raise HTTPException(400, "Parámetros demasiado largos")
+    game_row = rows("SELECT game_id FROM monsters WHERE id=?", monster_id)
+    if not game_row:
+        raise HTTPException(404, "Monstruo desconocido")
+    talismans = _owned_talismans(body.get("owned_talismans"), game_row[0]["game_id"])
     out = _hunt.compare_current(
         monster_id, rank, weapon, current, hr,
         _missing(str(body.get("missing") or "")),
         _owned_decos(str(body.get("owned_decos") or "")),
         bool(body.get("first", 1)), _missing(str(body.get("hunted") or "")),
         pinned_weapon_id=body.get("pinned_weapon_id")
-        if isinstance(body.get("pinned_weapon_id"), int) else None)
+        if isinstance(body.get("pinned_weapon_id"), int) else None,
+        owned_talismans=talismans,
+        talismans_only=bool(body.get("talismans_only")))
     if out is None:
         raise HTTPException(404, "No se pudo comparar: revisa el arma elegida")
     return out

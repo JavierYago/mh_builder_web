@@ -1,4 +1,4 @@
-import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=11";
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=12";
 
 // ------------------------------------------------------------------ utilidades
 const $app = document.getElementById("app");
@@ -204,6 +204,69 @@ document.addEventListener("click", (e) => {
   route(true);
 });
 
+// «Mis talismanes»: inventario aleatorio propio por juego (Rise/Wilds; en
+// World, cigua personalizada opcional, porque allí las ciguas son
+// forjables). Por defecto los tuyos compiten contra el objetivo (sintético
+// de Rise o amuleto forjable); con «Usar solo mis talismanes» el optimizador
+// no puede recomendar ninguno que no sea tuyo. Sin talismanes ni
+// interruptor no se manda parámetro: comportamiento de siempre.
+const talismanKey = (game) => `talismans:${game}`;
+const talismanOnlyKey = (game) => `talismansOnly:${game}`;
+const getTalismans = (game) => {
+  const list = store.get(talismanKey(game), []);
+  return Array.isArray(list) ? list : [];
+};
+const setTalismans = (game, list) => store.set(talismanKey(game), list);
+const isTalismansOnly = (game) => store.get(talismanOnlyKey(game), false);
+const setTalismansOnly = (game, on) => store.set(talismanOnlyKey(game), on);
+const talismansParam = (game) => {
+  const list = getTalismans(game);
+  const only = isTalismansOnly(game);
+  if (!list.length && !only) return "";
+  const payload = list.map((t) => ({
+    name: t.name || "",
+    skills: (t.skills || []).map((x) => [x.id, x.level]),
+    slots: t.slots || [],
+  }));
+  return `owned_talismans=${encodeURIComponent(JSON.stringify(payload))}&talismans_only=${only ? 1 : 0}`;
+};
+const talismanLabel = (t) => t.name
+  || (t.skills?.length ? `Tu talismán: ${t.skills.map((x) => `${x.name_es} ${x.level}`).join(" · ")}`
+    : "Tu talismán (solo huecos)");
+
+function talismanPanel(game) {
+  const list = getTalismans(game);
+  const only = isTalismansOnly(game);
+  const world = game === "world";
+  const what = world ? "cigua personalizada" : "talismanes";
+  return `<div class="missing-panel tex-leather frame-bronze">
+    <div><div class="eyebrow">Mis talismanes</div>
+      <p>${list.length
+        ? `Tienes <b>${list.length}</b> ${what} indicado${list.length > 1 ? "s" : ""}. ${only
+          ? "La build se monta <b>solo con los tuyos</b>: ningún objetivo de fusión ni amuleto forjable."
+          : "Compiten contra el objetivo de farmeo/forja; si gana el objetivo, la build lo dirá y no lo presentará como tuyo."}`
+        : only
+          ? "«Usar solo mis talismanes» está activo pero no has indicado ninguno: la build irá sin talismán."
+          : world
+            ? "En World las ciguas son <b>forjables</b>, así que no hace falta indicarlas; solo si quieres fijar una cigua personalizada."
+            : "Aún no has indicado tus talismanes aleatorios: se propone un objetivo de farmeo realista para tu etapa."}
+      Ajústalo en <a href="#/talismanes/${esc(game)}">Mis talismanes</a>.</p></div>
+    <div class="missing-chips">
+      <button class="mon-chip ${only ? "" : "off"}" data-talisman-only-toggle="${esc(game)}"
+        title="Si está activo, la build solo puede usar tus talismanes">${only ? "✓ Solo mis talismanes" : "Usar solo mis talismanes"}</button>
+    </div>
+  </div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-talisman-only-toggle]");
+  if (!t) return;
+  e.preventDefault();
+  const game = t.dataset.talismanOnlyToggle;
+  setTalismansOnly(game, !isTalismansOnly(game));
+  route(true);
+});
+
 const SPECIAL_MONSTERS = {
   world: ["Safi'jiiva", "Alatreon", "Raging Brachydios", "Furious Rajang", "Kulve Taroth",
     "Brute Tigrex", "Fatalis", "Rajang", "Stygian Zinogre", "Frostfang Barioth",
@@ -387,7 +450,7 @@ async function viewBuilds(expId, typeId) {
   setNav("home");
   $app.innerHTML = loader();
   const gameOf = expId.split("-")[0];
-  const qs = [missingParam(gameOf), huntedParam(gameOf), ownedDecosParam(gameOf)].filter(Boolean).join("&");
+  const qs = [missingParam(gameOf), huntedParam(gameOf), ownedDecosParam(gameOf), talismansParam(gameOf)].filter(Boolean).join("&");
   const res = await api(`/api/builds/${encodeURIComponent(expId)}/${encodeURIComponent(typeId)}${qs ? `?${qs}` : ""}`);
   const { game: g, expansion: exp, weapon_type: wt, tiers } = res;
   setGameTheme(g.id);
@@ -405,7 +468,8 @@ async function viewBuilds(expId, typeId) {
     </header>
     ${missingPanel(g.id, res.blocked_by_missing || [])}
     ${inventoryPanel(g.id)}
-    <p class="section-sub">${qs ? "Builds recalculadas al momento con tu progreso e inventario." : "Builds por etapa precalculadas con el optimizador; si marcas «Mi progreso» o activas tu inventario de adornos, se recalculan al momento con tu perfil."}</p>
+    ${talismanPanel(g.id)}
+    <p class="section-sub">${qs ? "Builds recalculadas al momento con tu progreso, tus adornos y tus talismanes." : "Builds por etapa precalculadas con el optimizador; si marcas «Mi progreso» o activas tu inventario de adornos, se recalculan al momento con tu perfil."}</p>
     ${tiers.length ? `<div class="build-layout">
       <aside class="ledger tex-leather frame-bronze">
         <h4>REGISTRO DE RANGOS</h4>
@@ -499,12 +563,15 @@ function buildHtml(b) {
   }).join("");
   const charmDecos = (b.decorations || []).filter((d) => d.owner === "charm");
   const charm = b.charm ? `<div class="equip ${rc(b.charm.rarity)}">${iconFrame({ rarity: b.charm.rarity, kind: "charm" })}<div>
-      <div class="kind">${b.charm.synthetic ? "Talismán" : "Amuleto"} ${rarTag(b.charm.rarity)} ${slots(b.charm.slots, charmDecos)}
-        ${b.charm.synthetic ? '<span class="random-tag" title="En Rise los talismanes son aleatorios">ALEATORIO</span>' : ""}</div>
+      <div class="kind">${b.charm.owned ? "Tu talismán" : b.charm.synthetic ? "Talismán objetivo" : "Amuleto"}
+        ${b.charm.rarity ? rarTag(b.charm.rarity) : ""} ${slots(b.charm.slots, charmDecos)}
+        ${b.charm.owned ? '<span class="random-tag owned-tag" title="De tu inventario «Mis talismanes»">TUYO</span>'
+          : b.charm.synthetic ? '<span class="random-tag" title="En Rise los talismanes son aleatorios: aún no lo tienes">ALEATORIO · OBJETIVO</span>' : ""}</div>
       <div class="ename">${nm(b.charm)}</div>
       <div class="row">${skillChips(b.charm.skills, () => true)}</div>
       ${jewelsLine(charmDecos)}
-      ${b.charm.synthetic ? `<div class="row talisman-note">Objetivo realista para esta etapa · ${esc(b.charm.method || "Crisol de fusión")}. Busca uno igual o mejor.</div>` : ""}
+      ${b.charm.owned ? `<div class="row talisman-note">De tu inventario «Mis talismanes»: ya lo tienes, no hay que farmearlo.</div>`
+        : b.charm.synthetic ? `<div class="row talisman-note">Objetivo de fusión para esta etapa · ${esc(b.charm.method || "Crisol de fusión")}. Aún no lo tienes: busca uno igual o mejor e indícalo en «Mis talismanes».</div>` : ""}
     </div></div>` : "";
 
   const skills = b.skills.filter((s) => s.level > 0).map((s) => `<div class="skill-line" title="${esc(s.description || "")}">
@@ -834,6 +901,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
       <div class="icon-frame">${img(classIcon(t.id), "class-icon")}</div><div class="name">${esc(t.name)}</div></a>`).join("")}</div>
     <div id="missing-slot">${weapon ? missingPanel(m.game_id) : ""}</div>
     ${weapon ? inventoryPanel(m.game_id) : ""}
+    ${weapon ? talismanPanel(m.game_id) : ""}
     ${weapon ? '<div id="my-equipment"></div>' : ""}
     <div id="hunt-build">${weapon ? loader() : ""}</div>
   </div>`;
@@ -1076,13 +1144,15 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
       out.innerHTML = loader();
       try {
         const qs = new URLSearchParams([missingParam(m.game_id), huntedParam(m.game_id),
-          ownedDecosParam(m.game_id)].filter(Boolean).join("&"));
+          ownedDecosParam(m.game_id), talismansParam(m.game_id)].filter(Boolean).join("&"));
         const resp = await fetch(`/api/hunt/${m.id}/compare`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             rank, weapon, hr: myRank, first: isFirstHunt(m) ? 1 : 0,
             missing: qs.get("missing") || "", hunted: qs.get("hunted") || "",
             owned_decos: qs.get("owned_decos") || "",
+            owned_talismans: qs.get("owned_talismans") || "",
+            talismans_only: qs.get("talismans_only") === "1",
             pinned_weapon_id: pinnedWeaponId, current: equip,
           }),
         });
@@ -1150,7 +1220,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
   };
   const loadBuild = async () => {
   try {
-    const qs = [missingParam(m.game_id), huntedParam(m.game_id), ownedDecosParam(m.game_id)].filter(Boolean).join("&");
+    const qs = [missingParam(m.game_id), huntedParam(m.game_id), ownedDecosParam(m.game_id), talismansParam(m.game_id)].filter(Boolean).join("&");
     const first = isFirstHunt(m) ? "&first=1" : "&first=0";
     const pinned = pinnedWeaponId ? `&weapon_id=${pinnedWeaponId}` : "";
     const b = await api(`/api/hunt/${m.id}?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}${pinned}`);
@@ -1372,6 +1442,193 @@ async function viewInventory(gameId) {
   render();
 }
 
+// ------------------------------------------------------------------ mis talismanes
+async function viewTalismans(gameId) {
+  setNav("talismanes");
+  const gs = (await games()).filter((g) => g.has_data);
+  gameId = gs.some((g) => g.id === gameId) ? gameId : gs[0].id;
+  setGameTheme(gameId);
+  const world = gameId === "world";
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], ["Mis talismanes"]])}
+    <section class="guild-hero"><div class="eyebrow">Mis talismanes</div>
+      <h1>${world ? "¿Fijas tu cigua?" : "¿Qué talismanes te han salido?"}</h1>
+      <p>${world
+        ? "En World las ciguas son <b>forjables</b> y la build ya elige la mejor de la forja: "
+          + "esto solo sirve si quieres fijar una cigua personalizada con tus habilidades y huecos."
+        : "Los talismanes son <b>aleatorios</b>: apunta los tuyos tal como te salieron "
+          + "(habilidades, niveles y huecos) y las builds competirán con ellos de verdad, "
+          + "en vez de asumir un objetivo de farmeo que aún no tienes."}
+      Se guarda en este navegador, por juego. Máximo 20.</p></section>
+    <div class="toolbar"><div class="tabs">${gs.map((x) => `<a class="tab ${x.id === gameId ? "active" : ""}" href="#/talismanes/${x.id}">${esc(x.name.replace("Monster Hunter", "MH").replace(":", ""))}</a>`).join("")}</div></div>
+    <div class="toolbar progress-actions">
+      <button class="mon-chip" id="t-only"></button>
+      <span class="progress-count" id="t-count"></span>
+    </div>
+    <p class="section-sub" id="t-only-note"></p>
+    <div id="t-list">${loader()}</div>
+    <section class="missing-panel tex-leather frame-bronze talisman-form-panel">
+      <div>
+        <div class="eyebrow" id="t-form-title">Añadir un talismán tuyo</div>
+        <p>Nombre opcional (para reconocerlo), hasta 3 habilidades buscadas en español
+        y hasta 3 huecos de adorno. Sin habilidades también vale, si solo aporta huecos.</p>
+        <div class="talisman-form">
+          <input class="search" id="t-name" maxlength="40" placeholder="Nombre (opcional), p. ej. «El de Ojo crítico»" aria-label="Nombre del talismán">
+          ${[0, 1, 2].map((i) => `<div class="talisman-skill-row">
+            <input class="search t-skill" list="t-skills" placeholder="Habilidad ${i + 1} (busca en español)…" aria-label="Habilidad ${i + 1}">
+            <select class="t-level" aria-label="Nivel de la habilidad ${i + 1}"></select>
+          </div>`).join("")}
+          <datalist id="t-skills"></datalist>
+          <div class="talisman-skill-row">
+            <span class="talisman-slots-label">Huecos de adorno</span>
+            ${[0, 1, 2].map((i) => `<select class="t-slot" aria-label="Hueco ${i + 1}">
+              <option value="0">—</option>${[1, 2, 3, 4].map((n) => `<option value="${n}">Nivel ${n}</option>`).join("")}
+            </select>`).join("")}
+          </div>
+          <div class="ws-filters">
+            <button class="mon-chip" id="t-save">Añadir talismán</button>
+            <button class="mon-chip off" id="t-cancel" hidden>Cancelar edición</button>
+          </div>
+          <p class="talisman-msg" id="t-msg" role="status"></p>
+        </div>
+      </div>
+    </section>
+  </div>`;
+
+  const allSkills = await api(`/api/skills/${encodeURIComponent(gameId)}`);
+  const skills = allSkills
+    .filter((x) => x.kind === "armor" || x.kind === "weapon")
+    .sort((a, b) => (a.name_es || a.name).localeCompare(b.name_es || b.name, "es"));
+  const byEs = new Map(skills.map((x) => [(x.name_es || x.name).toLowerCase(), x]));
+  document.getElementById("t-skills").innerHTML = skills
+    .map((x) => `<option value="${esc(x.name_es || x.name)}" label="${esc(x.name)} · máx. ${esc(x.max_level)}"></option>`).join("");
+
+  let editing = null; // índice en edición o null (añadir)
+  const listEl = document.getElementById("t-list");
+  const msgEl = document.getElementById("t-msg");
+  const onlyEl = document.getElementById("t-only");
+  const skillInputs = [...document.querySelectorAll(".t-skill")];
+  const levelSelects = [...document.querySelectorAll(".t-level")];
+  const slotSelects = [...document.querySelectorAll(".t-slot")];
+
+  const refreshLevels = (i, keep) => {
+    const sk = byEs.get(skillInputs[i].value.trim().toLowerCase());
+    const max = sk ? (sk.max_level || 1) : 1;
+    const cur = keep ?? (parseInt(levelSelects[i].value, 10) || 1);
+    levelSelects[i].innerHTML = Array.from({ length: max }, (_, n) =>
+      `<option value="${n + 1}" ${n + 1 === Math.min(cur, max) ? "selected" : ""}>Nivel ${n + 1}</option>`).join("");
+    levelSelects[i].disabled = !sk;
+  };
+  skillInputs.forEach((input, i) => {
+    refreshLevels(i, 1);
+    input.addEventListener("change", () => refreshLevels(i));
+    input.addEventListener("input", () => refreshLevels(i));
+  });
+
+  const refreshHead = () => {
+    const list = getTalismans(gameId);
+    const only = isTalismansOnly(gameId);
+    document.getElementById("t-count").textContent =
+      `${list.length} talismán(es) tuyo(s) en este juego`;
+    onlyEl.textContent = only ? "✓ Usar solo mis talismanes" : "Usar solo mis talismanes";
+    onlyEl.classList.toggle("off", !only);
+    document.getElementById("t-only-note").innerHTML = only
+      ? "<b>Solo los tuyos:</b> la build no puede recomendar ningún talismán que no sea tuyo"
+        + (gameId === "rise" ? " (nada de objetivos de fusión)."
+          : " (en este juego eso excluye también los amuletos/ciguas forjables).")
+        + (list.length ? "" : " Como aún no has indicado ninguno, irá sin talismán.")
+      : "<b>Compitiendo:</b> tus talismanes se enfrentan al objetivo de farmeo/forja y gana el mejor; "
+        + "si gana el objetivo, la build lo dice claramente y no lo presenta como tuyo.";
+  };
+  const render = () => {
+    refreshHead();
+    const list = getTalismans(gameId);
+    listEl.innerHTML = list.length ? `<div class="deco-grid">${list.map((t, i) => `
+      <div class="deco-item owned tex-leather frame-bronze">
+        <div class="icon-frame sm r9">${CHARM_ICON}</div>
+        <div class="deco-info"><div class="pn">${esc(talismanLabel(t))} ${slots(t.slots || [])}</div>
+          <div class="ps">${(t.skills || []).map((x) => `${esc(x.name_es)} ${x.level}`).join(" · ") || "Sin habilidades, solo huecos"}</div></div>
+        <div class="qty">
+          <button data-t-edit="${i}" title="Editar">✎</button>
+          <button data-t-del="${i}" title="Borrar" aria-label="Borrar talismán">×</button>
+        </div>
+      </div>`).join("")}</div>`
+      : `<div class="empty-state tex-parchment"><h3>Aún no has apuntado ninguno</h3>
+         <p>${world ? "Y no pasa nada: la cigua forjable se elige sola."
+           : "Añade abajo el mejor que te haya salido y la próxima build ya lo tendrá en cuenta."}</p></div>`;
+  };
+  const resetForm = () => {
+    editing = null;
+    document.getElementById("t-name").value = "";
+    skillInputs.forEach((input, i) => { input.value = ""; refreshLevels(i, 1); });
+    slotSelects.forEach((sel) => { sel.value = "0"; });
+    document.getElementById("t-save").textContent = "Añadir talismán";
+    document.getElementById("t-form-title").textContent = "Añadir un talismán tuyo";
+    document.getElementById("t-cancel").hidden = true;
+    msgEl.textContent = "";
+  };
+  listEl.addEventListener("click", (e) => {
+    const del = e.target.closest("[data-t-del]");
+    const edit = e.target.closest("[data-t-edit]");
+    const list = getTalismans(gameId);
+    if (del) {
+      list.splice(+del.dataset.tDel, 1);
+      setTalismans(gameId, list);
+      resetForm(); render();
+    } else if (edit) {
+      const t = list[+edit.dataset.tEdit];
+      if (!t) return;
+      editing = +edit.dataset.tEdit;
+      document.getElementById("t-name").value = t.name || "";
+      skillInputs.forEach((input, i) => {
+        input.value = t.skills?.[i]?.name_es || "";
+        refreshLevels(i, t.skills?.[i]?.level || 1);
+      });
+      slotSelects.forEach((sel, i) => { sel.value = String(t.slots?.[i] || 0); });
+      document.getElementById("t-save").textContent = "Guardar cambios";
+      document.getElementById("t-form-title").textContent = "Editar talismán";
+      document.getElementById("t-cancel").hidden = false;
+      msgEl.textContent = "";
+      document.getElementById("t-name").scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  });
+  document.getElementById("t-cancel").addEventListener("click", resetForm);
+  onlyEl.addEventListener("click", () => {
+    setTalismansOnly(gameId, !isTalismansOnly(gameId));
+    refreshHead();
+  });
+  document.getElementById("t-save").addEventListener("click", () => {
+    const picked = [];
+    for (let i = 0; i < 3; i++) {
+      const raw = skillInputs[i].value.trim();
+      if (!raw) continue;
+      const sk = byEs.get(raw.toLowerCase());
+      if (!sk) { msgEl.textContent = `«${raw}» no es una habilidad de este juego: elígela de la lista.`; return; }
+      if (picked.some((x) => x.id === sk.id)) { msgEl.textContent = "La misma habilidad dos veces no vale: déjala una vez con su nivel total."; return; }
+      picked.push({ id: sk.id, name_es: sk.name_es || sk.name,
+                    level: Math.min(parseInt(levelSelects[i].value, 10) || 1, sk.max_level || 1) });
+    }
+    const slotsPicked = slotSelects.map((sel) => parseInt(sel.value, 10) || 0)
+      .filter((n) => n > 0).sort((a, b) => b - a);
+    if (!picked.length && !slotsPicked.length) {
+      msgEl.textContent = "Indica al menos una habilidad o un hueco: un talismán vacío no aporta nada.";
+      return;
+    }
+    const list = getTalismans(gameId);
+    if (editing === null && list.length >= 20) {
+      msgEl.textContent = "Máximo 20 talismanes por juego: borra los que ya no uses.";
+      return;
+    }
+    const item = { name: document.getElementById("t-name").value.trim().slice(0, 40),
+                   skills: picked, slots: slotsPicked };
+    if (editing === null) list.push(item); else list[editing] = item;
+    setTalismans(gameId, list);
+    resetForm(); render();
+    msgEl.textContent = "Guardado. La próxima build ya lo tendrá en cuenta.";
+  });
+  render();
+}
+
 function notFound() {
   $app.innerHTML = `<div class="page"><div class="empty-state tex-parchment"><h3>Rastro perdido</h3><p>Esta página no existe.</p><p><a class="chip key" href="#/">Volver al tablón</a></p></div></div>`;
 }
@@ -1393,6 +1650,7 @@ async function route(keepScroll = false) {
       case "caceria": return parts[2] ? await viewMonster(parts[1], +parts[2], parts[3], parts[4]) : await viewHunt(parts[1]);
       case "progreso": return await viewProgress(parts[1]);
       case "inventario": return await viewInventory(parts[1]);
+      case "talismanes": return await viewTalismans(parts[1]);
       default: return notFound();
     }
   } catch (err) {
