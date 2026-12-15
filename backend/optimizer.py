@@ -932,6 +932,7 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
             best = dict(score=score, _select=select, power=power, share=share, color=color,
                         weapon=w, weights=weights, floors=weapon_floors, **result)
     best.pop("_select", None)
+    best["piece_alternatives"] = _piece_alternatives(best, deadline)
     best["alternatives"] = [w for _, w in ranked[:6] if w["id"] != best["weapon"]["id"]][:4]
     best["target"] = target
     best["blocked"] = tier["blocked"]
@@ -940,6 +941,39 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
     best["talismans_only"] = bool(talismans_only)
     best["assumptions"] = assumptions
     return best
+
+
+def _piece_alternatives(best: dict, deadline=None) -> list:
+    """Mejor alternativa de cada hueco cambiando SOLO esa pieza.
+
+    Se evalúa con el evaluador del propio optimizador (mismos pesos, suelos,
+    inventario de adornos y relleno voraz), así la diferencia que se enseña
+    en «¿Por qué esta pieza?» es la del modelo, no una estimación aparte.
+    Candidatas: las mejores por hueco que ya usa la búsqueda local
+    (swap_per_kind). Si el presupuesto de tiempo ya se agotó (Render free),
+    se devuelve None por hueco y la explicación se queda en el trueque
+    cualitativo: nunca se retrasa la build por explicarla.
+    """
+    evaluate = best.pop("_evaluate_swap", None)
+    swap_pieces = best.pop("_swap_pieces", None)
+    if evaluate is None or swap_pieces is None:
+        return [None] * len(KINDS)
+    out = []
+    for idx, kind in enumerate(KINDS):
+        current = best["pieces"][idx]
+        alt = None
+        for cand_piece in [None, *swap_pieces[kind]]:
+            if deadline and time.monotonic() > deadline:
+                return [None] * len(KINDS)
+            if (cand_piece is None) == (current is None) and (
+                    cand_piece is None or cand_piece["id"] == current["id"]):
+                continue
+            pieces = best["pieces"][:idx] + [cand_piece] + best["pieces"][idx + 1:]
+            cand = evaluate(pieces, best["charm"])
+            if alt is None or cand["value"] > alt["value"]:
+                alt = cand
+        out.append(alt)
+    return out
 
 
 def _slot_values(decos, weights):
@@ -1459,6 +1493,12 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
         if (_tier_of(cand["skills"]), cand["value"]) > \
                 (_tier_of(chosen["skills"]), chosen["value"]):
             chosen = cand
+    # Para «¿Por qué esta pieza?» optimize() evalúa, solo en el arma
+    # ganadora, la mejor alternativa de cada hueco con este mismo evaluador
+    # (mismo modelo, joyas rellenadas de nuevo). No se hace aquí para no
+    # pagar 5×candidatas por cada arma comparada que luego se descarta.
+    chosen["_swap_pieces"] = swap_pieces
+    chosen["_evaluate_swap"] = _evaluate
     return chosen
 
 
@@ -1624,6 +1664,219 @@ def required_monsters(data: GameData, result: dict) -> list[dict]:
     return out
 
 
+_ELEM_ES_WHY = {"fire": "fuego", "water": "agua", "thunder": "rayo",
+                "ice": "hielo", "dragon": "draco"}
+_STATUS_ES_WHY = {"poison": "veneno", "paralysis": "parálisis",
+                  "sleep": "sueño", "blast": "nitro"}
+_SLOT_GLYPH = {1: "①", 2: "②", 3: "③", 4: "④"}
+
+
+def _dead_reason(name: str, weights: dict, weapon: dict) -> str | None:
+    """Motivo si una habilidad innata no aporta nada con ESTA arma.
+
+    Caso de Javier: faja Azure Age Obi α+ con Ataque de agua 3 en una build
+    de hielo. El peso ya es 0 en el perfil (solo puntúa el ataque del
+    elemento propio), pero la explicación debe decirlo en cristiano y no
+    dejar que parezca un error de la recomendación.
+    """
+    el = (weapon.get("element") or "").lower()
+    for elem, skill in meta.ELEMENT_NAMES.items():
+        if name in (f"{skill} Attack", f"{skill} Alignment") and elem != el:
+            if el in _ELEM_ES_WHY:
+                return (f"tu arma es de {_ELEM_ES_WHY[el]}, así que no suma "
+                        "daño en esta build")
+            if el in _STATUS_ES_WHY:
+                return (f"tu arma es de {_STATUS_ES_WHY[el]}, así que no suma "
+                        "daño en esta build")
+            return "tu arma no tiene ese elemento, así que no suma daño en esta build"
+    for status, skill in meta.STATUS_SKILL.items():
+        if name == skill and status != el:
+            return "tu arma no aplica ese estado, así que no aporta en esta build"
+    if weights.get(name, 0) <= 0:
+        return "el modelo no la valora para esta arma y este monstruo"
+    return None
+
+
+def _active_granted(data: GameData, bonus_counts) -> set:
+    out = set()
+    for bid, n in (bonus_counts or {}).items():
+        b = data.bonuses.get(bid)
+        if b:
+            out.update(r["skill_name"] for r in b["ranks"] if n >= r["pieces"])
+    return out
+
+
+def _piece_why(data: GameData, result: dict, kind: str, piece: dict,
+               scorer: Scorer, unlocked: set) -> dict:
+    """«¿Por qué esta pieza?»: explicación desde los datos del modelo.
+
+    Sin LLM y sin cifras inventadas: habilidades innatas útiles/muertas con
+    su motivo, bonificación de conjunto que sostiene, huecos y defensa, y
+    la mejor alternativa de ese hueco evaluada por el propio optimizador
+    con su diferencia de puntuación. Tono acogedor: una habilidad muerta
+    no es un error, es el precio del paquete.
+    """
+    weights = result["weights"]
+    weapon = result["weapon"]
+    useful, dead = [], []
+    for name, lvl in piece["skills"].items():
+        reason = _dead_reason(name, weights, weapon)
+        entry = dict(name=name, name_es=data.skill_es(name), level=lvl,
+                     dead=reason is not None, dead_reason=reason)
+        (dead if reason else useful).append(entry)
+    lines = []
+    # Bonificaciones de conjunto: ¿esta pieza enciende alguna?
+    bonus_lines, critical_bonus = [], None
+    counts = result["bonus_counts"]
+    for bid in piece.get("bonus_ids") or []:
+        b = data.bonuses.get(bid)
+        if not b:
+            continue
+        n = counts.get(bid, 0)
+        ranks = sorted(b["ranks"], key=lambda r: r["pieces"])
+        active = [r for r in ranks if n >= r["pieces"]]
+        bname = b["name_es"] or b["name"]
+        if active:
+            top = active[-1]
+            granted = data.skill_es(top["skill_name"])
+            if n == top["pieces"]:
+                critical_bonus = granted
+                bonus_lines.append(
+                    f"Es una de las {n} piezas que encienden {granted} "
+                    f"(bonificación {bname}, umbral {top['pieces']}): sin "
+                    "esta pieza, o sin otra que cuente para la misma "
+                    "bonificación, se apaga entera.")
+            else:
+                bonus_lines.append(
+                    f"Forma parte de las {n} piezas que cuentan para "
+                    f"{bname}, que activa {granted}. Otra pieza que cuente "
+                    "para la misma bonificación podría sustituirla sin "
+                    "apagarla; una de fuera, no.")
+        else:
+            nxt = next((r for r in ranks if n < r["pieces"]), None)
+            if nxt:
+                bonus_lines.append(
+                    f"Aporta a {bname} ({n} de {nxt['pieces']} piezas para "
+                    f"{data.skill_es(nxt['skill_name'])}), aunque esa "
+                    "bonificación no llega a activarse en esta build.")
+    lines.extend(bonus_lines)
+    if useful:
+        lines.append("Habilidades innatas que sí trabajan aquí: "
+                     + ", ".join(f"{s['name_es']} {s['level']}" for s in useful) + ".")
+    for s in dead:
+        lines.append(
+            f"Ojo, {s['name_es']} {s['level']} está muerta en esta build: "
+            f"{s['dead_reason']}. No es un descuido: la pieza gana por el "
+            "resto del paquete, y esa habilidad es el precio.")
+    # Niveles por encima del tope: parte de la habilidad sobra.
+    for s in useful:
+        total = result["skills"].get(s["name"], 0)
+        cap = scorer.cap(s["name"], unlocked)
+        if total > cap:
+            lines.append(
+                f"De {s['name_es']} sobra parte: la build suma {total} y el "
+                f"tope útil es {cap}; esos niveles de más no rinden.")
+    slots = piece.get("slots") or []
+    placed = [d for owner, _size, d in result["decos"] if owner == kind and d]
+    if slots:
+        glyphs = "".join(_SLOT_GLYPH.get(s, str(s)) for s in slots)
+        deco_txt = ""
+        if placed:
+            deco_txt = (" Ahí van engarzadas: "
+                        + ", ".join(d["name_es"] or d["name"] for d in placed) + ".")
+        lines.append(f"Huecos {glyphs} para adornos.{deco_txt}")
+    else:
+        lines.append("Sin huecos para adornos: todo lo que da es innato.")
+    if piece.get("defense_max"):
+        lines.append(f"Defensa {piece['defense_max']} ya mejorada al máximo.")
+    # Mejor alternativa de este hueco, evaluada por el optimizador.
+    alt_info = None
+    alts = result.get("piece_alternatives") or []
+    idx = KINDS.index(kind)
+    alt = alts[idx] if idx < len(alts) else None
+    if alt is not None:
+        alt_piece = alt["pieces"][idx]
+        cur_value = result["value"]
+        denom = 100 + cur_value
+        delta_pct = ((alt["value"] - cur_value) / denom * 100) if denom > 0 \
+            else alt["value"] - cur_value
+        alt_name = (alt_piece["name_es"] or alt_piece["name"]) if alt_piece \
+            else "dejar el hueco vacío"
+        alt_info = dict(
+            name=alt_piece["name"] if alt_piece else None,
+            name_es=alt_piece["name_es"] if alt_piece else None,
+            delta_pct=round(delta_pct, 1),
+            defense=(alt_piece.get("defense_max") if alt_piece else 0),
+            slots=(alt_piece.get("slots") or []) if alt_piece else [])
+        if delta_pct < -0.05:
+            lines.append(
+                f"La mejor alternativa en este hueco sería {alt_name}, y "
+                f"aun rellenando las joyas de nuevo la build bajaría un "
+                f"{abs(delta_pct):.1f} % según el modelo.")
+        elif delta_pct > 0.05:
+            lines.append(
+                f"Curiosidad honesta: cambiando solo esta pieza por "
+                f"{alt_name} el modelo daría un {delta_pct:.1f} % más; la "
+                "búsqueda no lo ha elegido por el conjunto de la build "
+                "(suelos, inventario o tiempo de cálculo).")
+        else:
+            lines.append(
+                f"La mejor alternativa, {alt_name}, empata en puntuación "
+                "con esta pieza según el modelo: elige por comodidad o por "
+                "lo que ya tengas forjado.")
+        lost_bonus = _active_granted(data, counts) - _active_granted(
+            data, alt["bonus_counts"])
+        gained_bonus = _active_granted(data, alt["bonus_counts"]) - \
+            _active_granted(data, counts)
+        if lost_bonus:
+            lines.append("Con ese cambio perderías la bonificación "
+                         + ", ".join(data.skill_es(g) for g in sorted(lost_bonus)) + ".")
+        if gained_bonus:
+            lines.append("A cambio encenderías "
+                         + ", ".join(data.skill_es(g) for g in sorted(gained_bonus)) + ".")
+        diffs = []
+        for name in set(result["skills"]) | set(alt["skills"]):
+            d = alt["skills"].get(name, 0) - result["skills"].get(name, 0)
+            if d and weights.get(name, 0) > 0:
+                diffs.append((weights[name] * d, name, d))
+        lost = [f"{data.skill_es(n)} {d:+d}" for _w, n, d in
+                sorted(diffs)[:4] if d < 0]
+        gained = [f"{data.skill_es(n)} {d:+d}" for _w, n, d in
+                  sorted(diffs, reverse=True)[:4] if d > 0]
+        if lost:
+            lines.append("Habilidades útiles que bajarían: " + ", ".join(lost) + ".")
+        if gained:
+            lines.append("Y subirían: " + ", ".join(gained) + ".")
+        if alt_piece and piece.get("defense_max") and alt_piece.get("defense_max"):
+            ddef = alt_piece["defense_max"] - piece["defense_max"]
+            if ddef:
+                lines.append(f"Defensa con la alternativa: {ddef:+d}.")
+    else:
+        lines.append(
+            "Si la cambias, fíjate en tres cosas: que no apague una "
+            "bonificación de conjunto, que sus habilidades innatas trabajen "
+            "con tu arma y que los huecos te dejen meter las joyas clave.")
+    if critical_bonus:
+        summary = f"Está por {critical_bonus}: es la pieza que enciende la bonificación."
+    elif useful:
+        summary = ("Está por " + ", ".join(f"{s['name_es']} {s['level']}"
+                                           for s in useful[:2])
+                   + (" y sus huecos." if slots else "."))
+    elif slots:
+        summary = "Está sobre todo por sus huecos para adornos."
+    else:
+        summary = "Está por el conjunto de la build: defensa y encaje con el resto."
+    if dead:
+        # La muerta que más llama la atención primero: ataque de otro
+        # elemento (Ataque de agua en build de hielo) antes que comodidad.
+        dead_sorted = sorted(dead, key=lambda s: s["name"] not in ELEMENT_ATTACK_SKILLS)
+        summary += (f" {dead_sorted[0]['name_es']} no aporta con esta arma, "
+                    "y aun así el paquete gana.")
+    return dict(summary=summary, lines=lines,
+                dead_skills=[s["name"] for s in dead],
+                alternative=alt_info)
+
+
 def serialize(data: GameData, result: dict) -> dict:
     weights = result["weights"]
     scorer = Scorer(data, weights, result["weapon"], elem_share=result.get("share", 0.0))
@@ -1639,8 +1892,12 @@ def serialize(data: GameData, result: dict) -> dict:
                            unlock_note=p.get("unlock_note"),
                            image_f=p["image_url_f"], set_name=p["set_name"], set_name_es=p["set_name_es"],
                            expansion=p["expansion_id"],
-                           skills=[dict(name=n, name_es=data.skill_es(n), level=l, useful=weights.get(n, 0) > 0)
-                                   for n, l in p["skills"].items()]))
+                           skills=[dict(name=n, name_es=data.skill_es(n), level=l,
+                                        useful=_dead_reason(n, weights, result["weapon"]) is None,
+                                        dead=_dead_reason(n, weights, result["weapon"]) is not None,
+                                        dead_reason=_dead_reason(n, weights, result["weapon"]))
+                                   for n, l in p["skills"].items()],
+                           why=_piece_why(data, result, kind, p, scorer, unlocked)))
     charm = result["charm"]
     decos = []
     for o, s, d in result["decos"]:

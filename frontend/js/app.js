@@ -524,7 +524,37 @@ function tierHtml(exp, t, i) {
 }
 
 function skillChips(list, key = (s) => s.useful) {
-  return (list || []).map((s) => `<span class="skill ${key(s) ? "key" : ""}">${esc(s.name_es || s.name)} ${s.level}</span>`).join("");
+  return (list || []).map((s) => s.dead
+    ? `<span class="skill dead" title="Sin efecto en esta build: ${esc(s.dead_reason || "")}">${esc(s.name_es || s.name)} ${s.level} · sin efecto</span>`
+    : `<span class="skill ${key(s) ? "key" : ""}">${esc(s.name_es || s.name)} ${s.level}</span>`).join("");
+}
+
+// «¿Por qué esta pieza?»: explicación generada por el modelo (sin LLM) que
+// llega en p.why; el botón solo despliega el panel de esa pieza.
+let buildWhySeq = 0;
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-why-toggle]");
+  if (!btn) return;
+  const panel = document.getElementById(btn.getAttribute("aria-controls"));
+  if (!panel) return;
+  const open = panel.hidden;
+  panel.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent = open ? "Ocultar el porqué" : "¿Por qué esta pieza?";
+});
+
+function pieceWhyHtml(p) {
+  if (!p.why) return "";
+  const id = `why-${++buildWhySeq}-${p.kind}`;
+  const alt = p.why.alternative;
+  return `<div class="row"><button type="button" class="why-btn" data-why-toggle
+      aria-expanded="false" aria-controls="${id}">¿Por qué esta pieza?</button></div>
+    <div class="piece-why" id="${id}" hidden>
+      <p class="why-summary">${esc(p.why.summary)}</p>
+      <ul>${(p.why.lines || []).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
+      ${alt ? `<p class="why-alt">Mejor alternativa en este hueco: <b>${esc(alt.name_es || alt.name || "dejar el hueco vacío")}</b>
+        (${alt.delta_pct > 0 ? "+" : ""}${esc(alt.delta_pct)} % según el modelo)</p>` : ""}
+    </div>`;
 }
 
 function jewelsLine(decos) {
@@ -559,6 +589,7 @@ function buildHtml(b) {
         <div class="ename">${nm(p)} ${p.set_name ? `<small>· ${esc(p.set_name_es || p.set_name)}</small>` : ""}</div>
         <div class="row">${skillChips(p.skills)}</div>
         ${jewelsLine(decos)}
+        ${pieceWhyHtml(p)}
       </div></div>`;
   }).join("");
   const charmDecos = (b.decorations || []).filter((d) => d.owner === "charm");
@@ -882,9 +913,17 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
       <div class="rank-field inline"><label for="myrank">Tu ${rankName}</label>
         <div class="box"><span>${esc(rankLbl)}</span><input id="myrank" type="number" min="1" max="999" inputmode="numeric" placeholder="—" value="${myRank ?? ""}"></div>
         <small>Vacío = mejor equipo del rango</small></div>
-      <label class="rank-field inline" title="La build no usará equipo que requiera materiales de este monstruo">
-        <input type="checkbox" id="firsthunt" ${isFirstHunt(m) ? "checked" : ""}>
-        <span>Aún no lo he cazado</span><small>Sin equipo de este monstruo</small></label>
+      <label class="hunt-stamp ${isHunted(m.game_id, m.id) ? "is-hunted" : ""}"
+        title="Marca si ya has cazado a este monstruo; se guarda en «Mi progreso»">
+        <input type="checkbox" id="firsthunt" ${isHunted(m.game_id, m.id) ? "checked" : ""}
+          aria-label="Marcar a ${esc(m.name_es || m.name)} como cazado en Mi progreso">
+        <span class="hunt-stamp-card">
+          <span class="hunt-stamp-state">${isHunted(m.game_id, m.id) ? "Ya lo has cazado" : "Aún no lo has cazado"}</span>
+          <small>${isHunted(m.game_id, m.id)
+            ? "Su equipo está permitido en la build"
+            : "Sin equipo de este monstruo · pulsa para marcarlo cazado"}</small>
+          ${isHunted(m.game_id, m.id) ? '<span class="hunt-stamp-mark" aria-hidden="true">CAZADO</span>' : ""}
+        </span></label>
     </div>
     ${m.notes?.length ? `<div class="notice mine variant-note">★ ${m.notes.map(esc).join(" ")}</div>` : ""}
     <div class="dossier">
@@ -912,8 +951,10 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
   });
   document.getElementById("myrank").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.dispatchEvent(new Event("change")); });
   document.getElementById("firsthunt").addEventListener("change", (e) => {
-    // Sincroniza con «Mi progreso»: desmarcar = ya lo has cazado.
-    setHuntedMonster(m, !e.target.checked);
+    // Sello «CAZADO» sincronizado con «Mi progreso» en ambos sentidos:
+    // marcado = cazado (sello visible y equipo permitido); al desmarcarlo
+    // vuelve a primera cacería. «Mi progreso» lee la misma lista guardada.
+    setHuntedMonster(m, e.target.checked);
     viewMonster(gameId, monsterId, rank, weapon);
   });
   if (!weapon) return;

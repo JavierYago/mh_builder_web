@@ -1125,3 +1125,58 @@ Safi (sin supercrítico) quedan como estaban; Barroth sigue de fuego (el agua
 - Lavasioth y Barroth añadidos a la matriz de fiabilidad: **92 builds,
   0 fallos, 8 avisos** (los de siempre).
 - Suite completa: **82 tests en verde** (79 anteriores + 3 nuevos).
+
+## Mejora posterior 14: «¿Por qué esta pieza?» y sello «CAZADO»
+
+Peticiones de Javier (15-12): debatir la build pieza a pieza sin un asistente
+que invente, y sustituir la casilla «Aún no lo he cazado» por un sello rojo
+de cazado acorde con la temática.
+
+### «¿Por qué esta pieza?» (`backend/optimizer.py`, `frontend/js/app.js`)
+
+Botón en cada pieza de la build recomendada que despliega la explicación
+generada desde los datos del modelo, sin LLM: habilidades innatas útiles,
+habilidades muertas marcadas como tales con su motivo (también en la ficha,
+tachadas y con «sin efecto»), bonificación de conjunto que la pieza sostiene
+y si es la que la enciende, huecos con las joyas engarzadas, defensa, niveles
+por encima del tope y qué se perdería al cambiarla.
+
+La mejor alternativa de cada hueco se evalúa con el evaluador del propio
+optimizador (mismos pesos, suelos, inventario de adornos y relleno de joyas),
+solo para el arma ganadora y solo si queda presupuesto de tiempo; en Render
+free, si el presupuesto se agotó, la explicación se queda en el trueque
+cualitativo y nunca retrasa la build.
+
+Ejemplo real de Javier (Safi'jiiva, espadas dobles, RM 45): la faja Azure
+Age Obi α+ lleva Ataque de agua 3 en una build de hielo con Bergel Vetra.
+La explicación dice que Ataque de agua está muerta porque el arma es de
+hielo, que la faja es una de las 4 piezas que encienden Elemento crítico
+real, que sus huecos son ④①① según la BD, y que la mejor alternativa
+(Faja triunfal β+) bajaría la build un 7,7 % y apagaría esa bonificación.
+
+### Sello «CAZADO» (`frontend/js/app.js`, `frontend/css/styles.css`)
+
+La casilla «Aún no lo he cazado» pasa a ser una tarjeta con sello: si el
+monstruo está cazado según «Mi progreso», aparece un sello rojo «CAZADO»
+tipo tampón, girado, sobre la tarjeta, con el texto «Ya lo has cazado / Su
+equipo está permitido en la build»; si no, sin sello y «Aún no lo has
+cazado / Sin equipo de este monstruo». La casilla nativa sigue existiendo
+(oculta visualmente pero enfocable, con etiqueta accesible y foco visible
+sobre la tarjeta; el sello es decorativo, `aria-hidden`). Marcado ahora
+significa cazado, y el cambio se guarda en la misma lista de «Mi progreso»:
+sincronizado en ambos sentidos como antes.
+
+### Verificación
+
+- 6 tests nuevos en `tests/test_pieza_y_sello.py`: todas las piezas traen
+  explicación; el caso Azure Age/Ataque de agua muerto con motivo,
+  bonificación y alternativa con delta negativo; habilidades útiles nunca
+  marcadas muertas; sello solo si está cazado, accesible y sincronizado;
+  botón con `aria-expanded`/`aria-controls`. Test del checkbox anterior
+  actualizado a la nueva semántica (marcado = cazado).
+- Suite completa: **88 tests en verde** (82 anteriores + 6 nuevos).
+- Matriz de fiabilidad: **92 builds, 0 fallos, 8 avisos** (los de siempre).
+- `node --check frontend/js/app.js` OK. Build de Safi RM 45 en bajo
+  recurso con alternativas calculadas: ~1,3 s en local, misma puntuación
+  (40,27). **Sin prueba visual en el navegador de Javier**: el sello y el
+  panel hay que mirarlos al instalar el parche.

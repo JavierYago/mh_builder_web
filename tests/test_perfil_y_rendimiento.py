@@ -45,10 +45,13 @@ class PerfilTest(unittest.TestCase):
         self.assertTrue(any("Primera cacería" in e for e in b["explanation"]))
 
     def test_frontend_deriva_checkbox_del_perfil(self):
+        # Sello «CAZADO»: marcado = cazado según «Mi progreso» (antes la
+        # casilla era «Aún no lo he cazado» y marcada significaba lo
+        # contrario). Sin clave suelta: misma lista guardada del perfil.
         app = (ROOT / "frontend/js/app.js").read_text(encoding="utf-8")
-        self.assertIn("isFirstHunt(m) ? \"checked\"", app)
+        self.assertIn("isHunted(m.game_id, m.id) ? \"checked\"", app)
         self.assertNotIn("first:${m.id}", app)  # sin clave suelta desincronizada
-        self.assertIn("setHuntedMonster(m, !e.target.checked)", app)
+        self.assertIn("setHuntedMonster(m, e.target.checked)", app)
 
     def test_cache_compartida_entre_perfiles_equivalentes(self):
         # Marcar monstruos irrelevantes (historia) no invalida la caché:

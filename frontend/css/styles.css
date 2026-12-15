@@ -462,6 +462,18 @@ button { font: inherit; color: inherit; }
 .equip .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 5px; }
 .skill { font: 600 12px var(--font-data); padding: 2px 8px; background: #ffffff0a; color: var(--muted); }
 .skill.key { color: var(--sharpness-yellow); background: #e9c46a14; box-shadow: inset 0 0 0 1px #e9c46a40; }
+.skill.dead { color: #9a8a72; background: #ffffff05; box-shadow: inset 0 0 0 1px #ffffff14; text-decoration: line-through dotted; }
+/* «¿Por qué esta pieza?»: explicación del modelo bajo cada pieza */
+.why-btn { padding: 4px 10px; border: 1px solid #5b4426; background: #2c1d0e; color: #e8d9b8;
+  font: 700 12px var(--font-data); cursor: pointer; }
+.why-btn:hover, .why-btn:focus-visible { border-color: var(--bronze-light); background: #3a2812; outline: 2px solid var(--bronze-light); outline-offset: 1px; }
+.piece-why { margin-top: 8px; padding: 10px 12px; background: #00000055; box-shadow: var(--sunken);
+  border-left: 3px solid var(--bronze); font-size: 13.5px; color: var(--parch-2); }
+.piece-why .why-summary { margin: 0 0 6px; font-weight: 700; color: var(--bronze-light); }
+.piece-why ul { margin: 0; padding-left: 18px; }
+.piece-why li { margin-bottom: 5px; }
+.piece-why li::marker { content: "◆  "; color: #c98a4b; font-size: 10px; }
+.piece-why .why-alt { margin: 8px 0 0; color: var(--muted); }
 .jewel { display: inline-flex; align-items: center; gap: 6px; font: 600 12px var(--font-data); color: var(--parch-2); padding-right: 6px; }
 
 /* Notas de Cazador (pergamino) */
@@ -572,6 +584,27 @@ button { font: inherit; color: inherit; }
 .ctl-label, .rank-field.inline label { font: 700 11px var(--font-data); letter-spacing: .22em; text-transform: uppercase; color: var(--muted); }
 .rank-field.inline { margin: 0; min-width: 200px; }
 .rank-field.inline small { display: block; margin-top: 4px; color: var(--dim); font-size: 12px; }
+/* Sello «CAZADO»: sustituye la casilla «Aún no lo he cazado» por un tampón
+   rojo cuando el monstruo está en «Mi progreso». La casilla nativa sigue
+   ahí (oculta visualmente pero enfocable y anunciada); la tarjeta es su
+   etiqueta y el foco de teclado se ve sobre ella. */
+.hunt-stamp { position: relative; display: inline-block; cursor: pointer; }
+.hunt-stamp input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.hunt-stamp-card { position: relative; display: block; min-width: 230px; padding: 10px 14px;
+  background: #000000a6; box-shadow: var(--sunken); border: 1px solid var(--bronze-dark); overflow: hidden; }
+.hunt-stamp-state { display: block; font: 700 13px var(--font-data); letter-spacing: .14em;
+  text-transform: uppercase; color: var(--muted); }
+.hunt-stamp-card small { display: block; margin-top: 4px; color: var(--dim); font-size: 12px; }
+.hunt-stamp:hover .hunt-stamp-card { border-color: var(--bronze); }
+.hunt-stamp input:focus-visible + .hunt-stamp-card {
+  border-color: var(--bronze-light); outline: 2px solid var(--bronze-light); outline-offset: 2px; }
+.hunt-stamp.is-hunted .hunt-stamp-state { color: var(--parch-1); }
+.hunt-stamp-mark { position: absolute; right: 10px; top: 50%; transform: translateY(-50%) rotate(-9deg);
+  padding: 2px 10px; border: 3px double #c1272d; border-radius: 4px; color: #e63946;
+  font: 900 19px var(--font-title); letter-spacing: .18em; text-transform: uppercase;
+  opacity: .92; text-shadow: 0 0 1px #c1272d88; mix-blend-mode: screen; pointer-events: none;
+  -webkit-mask-image: radial-gradient(circle at 30% 40%, #000 92%, transparent 100%);
+  mask-image: radial-gradient(circle at 30% 40%, #000 92%, transparent 100%); }
 .variant-note { margin-top: 14px; }
 .missing-panel { display: grid; grid-template-columns: 1fr auto; gap: 16px; align-items: center; margin-top: 16px;
   padding: 14px 18px; clip-path: var(--cut-a); }
