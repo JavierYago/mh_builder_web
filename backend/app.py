@@ -16,10 +16,11 @@ from fastapi.staticfiles import StaticFiles
 
 log = logging.getLogger("mh_builder")
 
-from . import config, db, hunt, meta, thumbs
+from . import auth, config, db, hunt, meta, thumbs
 from .monster_threats import THREAT_ES, threats_for
 
 app = FastAPI(title="MH Builder", docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(auth.router)
 if config.CORS_ORIGINS:
     app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["GET"])
 
@@ -68,7 +69,8 @@ def _rate_limited(ip: str) -> bool:
 async def security_headers(request: Request, call_next):
     if len(request.url.query) > _MAX_QUERY:
         resp = JSONResponse({"detail": "Parámetros demasiado largos"}, status_code=414)
-    elif request.method == "POST" and int(request.headers.get("content-length") or 0) > _MAX_BODY:
+    elif request.method in ("POST", "PUT") and int(request.headers.get("content-length") or 0) > (
+            auth.MAX_PROFILE_BYTES if request.url.path == "/api/profile/state" else _MAX_BODY):
         resp = JSONResponse({"detail": "Cuerpo demasiado grande"}, status_code=413)
     elif request.url.path.startswith(_EXPENSIVE) and _rate_limited(_client_ip(request)):
         resp = JSONResponse(

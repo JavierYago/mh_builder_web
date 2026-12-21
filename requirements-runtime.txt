@@ -5,3 +5,5 @@ uvicorn[standard]>=0.30
 requests>=2.32
 python-dotenv>=1.0
 pillow>=10.0
+# Solo para guardar perfiles en Postgres externo (Neon/Supabase) si hay DATABASE_URL.
+psycopg[binary]>=3.2

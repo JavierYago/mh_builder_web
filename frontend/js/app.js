@@ -1,4 +1,5 @@
-import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=12";
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=13";
+import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=13";
 
 // ------------------------------------------------------------------ utilidades
 const $app = document.getElementById("app");
@@ -44,9 +45,21 @@ const img = (u, cls = "", alt = "") => {
   const s = safeImg(u);
   return s ? `<img src="${esc(s)}" class="${cls}" alt="${esc(alt)}" loading="lazy" referrerpolicy="no-referrer">` : "";
 };
+// Perfiles de cazador: todo el estado (progreso, adornos, talismanes,
+// rangos, equipo) vive en el perfil activo. La primera vez se migra el
+// estado antiguo de claves sueltas sin borrarlo (ver profiles.js).
+const profilesStore = loadProfiles(localStorage);
+const persistProfiles = () => {
+  try { localStorage.setItem(PROFILES_KEY, JSON.stringify(profilesStore)); } catch { /* sin almacenamiento */ }
+};
+persistProfiles();
 const store = {
-  get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin almacenamiento */ } },
+  get(k, d) { const v = activeProfile(profilesStore).state[k]; return v === undefined || v === null ? d : v; },
+  set(k, v) {
+    const state = activeProfile(profilesStore).state;
+    if (v === null || v === undefined) delete state[k]; else state[k] = v;
+    persistProfiles();
+  },
 };
 const rc = (r) => `r${Math.max(1, Math.min(r || 1, 12))}`;
 
@@ -1670,6 +1683,149 @@ async function viewTalismans(gameId) {
   render();
 }
 
+
+// ------------------------------------------------------------------ perfil de cazador
+async function viewProfile() {
+  setNav("perfil");
+  setGameTheme(null);
+  const prof = activeProfile(profilesStore);
+  const card = prof.card;
+  const hunted = huntedSummary(prof);
+  const totalHunted = Object.values(hunted).reduce((a, b) => a + b, 0);
+  const gameNames = { world: "World / Iceborne", rise: "Rise / Sunbreak", wilds: "Wilds", outlanders: "Outlanders" };
+  let auth = { enabled: false, user: null };
+  try { auth = await (await fetch("/api/auth/status")).json(); } catch { /* sin servidor de cuentas */ }
+
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], ["Mi perfil"]])}
+    <section class="guild-hero"><div class="eyebrow">Mi perfil</div><h1>Tarjeta de cazador</h1>
+      <p>Tu progreso, tus adornos y tus talismanes se guardan en el perfil activo
+      de este navegador. Exporta una copia en JSON para llevarla a otro dispositivo
+      ${auth.enabled ? "o inicia sesión con Google para guardarla en tu cuenta" : ""}.</p></section>
+
+    <div class="toolbar progress-actions">
+      <label>Perfil activo
+        <select id="pf-select" class="search">
+          ${profilesStore.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === prof.id ? "selected" : ""}>${esc(x.label)}</option>`).join("")}
+        </select></label>
+      <button class="mon-chip" id="pf-new">Nuevo perfil</button>
+      <button class="mon-chip" id="pf-delete" ${profilesStore.profiles.length < 2 ? "disabled" : ""}>Borrar perfil</button>
+      <button class="mon-chip" id="pf-export">Exportar copia (JSON)</button>
+      <label class="mon-chip pf-import">Importar copia<input type="file" id="pf-import" accept="application/json,.json" hidden></label>
+      <span class="progress-count" id="pf-msg" role="status"></span>
+    </div>
+
+    <div class="profile-layout">
+      <article class="hunter-card tex-leather frame-bronze" aria-label="Tarjeta de cazador">
+        ${totalHunted ? '<span class="hunt-stamp-mark profile-stamp" aria-hidden="true">CAZADO</span>' : ""}
+        <div class="eyebrow">Tarjeta de cazador</div>
+        <h2>${esc(card.name || prof.label)}</h2>
+        <dl>
+          <div><dt>Arma principal</dt><dd>${esc(card.weapon || "Sin indicar")}</dd></div>
+          <div><dt>Rango Maestro (RM)</dt><dd>${card.mr ?? "—"}</dd></div>
+          <div><dt>Rango de Cazador (RC)</dt><dd>${card.hr ?? "—"}</dd></div>
+          <div><dt>Monstruos cazados</dt><dd>${totalHunted}</dd></div>
+        </dl>
+        ${Object.keys(hunted).length ? `<ul class="profile-hunted">${Object.entries(hunted).map(([g, n]) => `<li>${esc(gameNames[g] || g)}: <b>${n}</b> cazados</li>`).join("")}</ul>` : "<p>Aún no has marcado monstruos en «Mi progreso».</p>"}
+      </article>
+
+      <form class="profile-edit tex-leather frame-bronze" id="pf-form">
+        <h2>Editar tarjeta</h2>
+        <label>Nombre de cazador<input name="name" maxlength="40" value="${esc(card.name)}" placeholder="Tu nombre en el juego"></label>
+        <label>Arma principal<select name="weapon">
+          <option value="">Sin indicar</option>
+          ${WEAPONS_ES.map((w) => `<option ${w === card.weapon ? "selected" : ""}>${esc(w)}</option>`).join("")}
+        </select></label>
+        <label>Rango Maestro (RM)<input name="mr" type="number" min="1" max="999" inputmode="numeric" value="${card.mr ?? ""}"></label>
+        <label>Rango de Cazador (RC)<input name="hr" type="number" min="1" max="999" inputmode="numeric" value="${card.hr ?? ""}"></label>
+        <button class="mon-chip" type="submit">Guardar tarjeta</button>
+      </form>
+    </div>
+
+    <section class="missing-panel tex-leather frame-bronze">
+      <div><div class="eyebrow">Cuenta</div>
+      ${auth.enabled
+        ? auth.user
+          ? `<p>Sesión iniciada como <b>${esc(auth.user.name || "cazador")}</b>. Puedes guardar este perfil en tu cuenta o recuperar el guardado; al recuperar se sustituye el estado del perfil activo de este navegador.</p>`
+          : "<p>Inicia sesión con Google para guardar tu perfil en tu cuenta y recuperarlo en cualquier dispositivo. Tus perfiles locales no se borran.</p>"
+        : "<p>El inicio de sesión con Google no está activado en este servidor; tus perfiles locales funcionan igual. Exporta copias en JSON como respaldo.</p>"}
+      </div>
+      <div class="missing-chips">
+        ${auth.enabled && !auth.user ? '<a class="mon-chip" href="/auth/google/login">Iniciar sesión con Google</a>' : ""}
+        ${auth.enabled && auth.user ? '<button class="mon-chip" id="pf-push">Guardar en mi cuenta</button><button class="mon-chip" id="pf-pull">Recuperar de mi cuenta</button><button class="mon-chip" id="pf-logout">Cerrar sesión</button>' : ""}
+      </div>
+    </section>
+  </div>`;
+
+  const msg = document.getElementById("pf-msg");
+  document.getElementById("pf-select").addEventListener("change", (e) => {
+    profilesStore.activeId = e.target.value;
+    persistProfiles(); cache.clear(); route(true);
+  });
+  document.getElementById("pf-new").addEventListener("click", () => {
+    const label = prompt("Nombre del nuevo perfil (p. ej. el de tu amigo del glaive insecto):", "");
+    if (!label?.trim()) return;
+    const created = newProfile(label.trim().slice(0, 40));
+    profilesStore.profiles.push(created);
+    profilesStore.activeId = created.id;
+    persistProfiles(); cache.clear(); route(true);
+  });
+  document.getElementById("pf-delete").addEventListener("click", () => {
+    if (!confirm(`¿Borrar el perfil «${prof.label}» y todo su estado guardado en este navegador?`)) return;
+    profilesStore.profiles = profilesStore.profiles.filter((x) => x.id !== prof.id);
+    profilesStore.activeId = profilesStore.profiles[0].id;
+    persistProfiles(); cache.clear(); route(true);
+  });
+  document.getElementById("pf-export").addEventListener("click", () => {
+    const blob = new Blob([exportProfile(prof)], { type: "application/json" });
+    const a = Object.assign(document.createElement("a"), {
+      href: URL.createObjectURL(blob),
+      download: `perfil-${(prof.card.name || prof.label || "cazador").replace(/[^\wáéíóúñ-]+/gi, "-")}.json`,
+    });
+    a.click(); URL.revokeObjectURL(a.href);
+    msg.textContent = "Copia exportada.";
+  });
+  document.getElementById("pf-import").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const imported = importProfile(await file.text());
+      profilesStore.profiles.push(imported);
+      profilesStore.activeId = imported.id;
+      persistProfiles(); cache.clear(); route(true);
+    } catch (err) { msg.textContent = `No se pudo importar: ${err.message}`; }
+  });
+  document.getElementById("pf-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    prof.card = sanitizeCard({ name: fd.get("name"), weapon: fd.get("weapon"), mr: fd.get("mr"), hr: fd.get("hr") });
+    if (prof.card.name) prof.label = prof.card.name;
+    persistProfiles(); route(true);
+  });
+  const sync = async (path, options, okText) => {
+    try {
+      const r = await fetch(path, options);
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Error ${r.status}`);
+      msg.textContent = okText;
+      return await r.json().catch(() => ({}));
+    } catch (err) { msg.textContent = err.message; return null; }
+  };
+  document.getElementById("pf-push")?.addEventListener("click", () =>
+    sync("/api/profile/state", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: prof }) }, "Perfil guardado en tu cuenta."));
+  document.getElementById("pf-pull")?.addEventListener("click", async () => {
+    const data = await sync("/api/profile/state", {}, "Perfil recuperado de tu cuenta.");
+    if (!data?.profile) return;
+    const idx = profilesStore.profiles.findIndex((x) => x.id === prof.id);
+    profilesStore.profiles[idx] = { ...data.profile, id: prof.id };
+    persistProfiles(); cache.clear(); route(true);
+  });
+  document.getElementById("pf-logout")?.addEventListener("click", async () => {
+    await sync("/auth/logout", { method: "POST" }, "Sesión cerrada.");
+    route(true);
+  });
+}
+
 function notFound() {
   $app.innerHTML = `<div class="page"><div class="empty-state tex-parchment"><h3>Rastro perdido</h3><p>Esta página no existe.</p><p><a class="chip key" href="#/">Volver al tablón</a></p></div></div>`;
 }
@@ -1692,6 +1848,7 @@ async function route(keepScroll = false) {
       case "progreso": return await viewProgress(parts[1]);
       case "inventario": return await viewInventory(parts[1]);
       case "talismanes": return await viewTalismans(parts[1]);
+      case "perfil": return await viewProfile();
       default: return notFound();
     }
   } catch (err) {
