@@ -69,13 +69,39 @@ const p = importProfile(JSON.stringify({ profile: {
   state: { "hunted:world": [], "clave-mala": 1 },
 }}));
 console.log(JSON.stringify({ label: p.label.length, weapon: p.card.weapon,
-  mr: p.card.mr, hr: p.card.hr, keys: Object.keys(p.state) }));
+  mr: p.card.mr, hr: p.card.hr, ranks: p.card.ranks, keys: Object.keys(p.state) }));
 """)
         self.assertEqual(out["label"], 40)
         self.assertEqual(out["weapon"], "")
         self.assertEqual(out["mr"], 49)
         self.assertIsNone(out["hr"])
+        # Migración: mr/hr antiguos pasan a ranks.world
+        self.assertEqual(out["ranks"]["world"], {"mr": 49, "hr": None})
+        self.assertEqual(out["ranks"]["rise"], {"mr": None, "hr": None})
+        self.assertEqual(out["ranks"]["wilds"], {"hr": None})
         self.assertEqual(out["keys"], ["hunted:world"])
+
+
+    def test_rangos_por_juego_sanitize_y_export(self):
+        out = self.run_node("""
+import { sanitizeCard, importProfile, exportProfile, newProfile } from "./frontend/js/profiles.js";
+const card = sanitizeCard({ name: "JaviY", weapon: "Espadas dobles", ranks: {
+  world: { mr: 56, hr: 83 }, rise: { mr: "10", hr: 1000 },
+  wilds: { hr: 5, mr: 99 }, inventado: { mr: 1 },
+}});
+const prof = newProfile("JaviY"); prof.card = card;
+const back = importProfile(exportProfile(prof));
+console.log(JSON.stringify({ card, back: back.card,
+  vacia: sanitizeCard(null).ranks, basura: sanitizeCard({ ranks: "x", mr: 7 }).ranks }));
+""")
+        self.assertEqual(out["card"]["ranks"]["world"], {"mr": 56, "hr": 83})
+        self.assertEqual(out["card"]["ranks"]["rise"], {"mr": 10, "hr": None})  # >999 fuera
+        self.assertEqual(out["card"]["ranks"]["wilds"], {"hr": 5})  # Wilds sin RM
+        self.assertNotIn("inventado", out["card"]["ranks"])
+        self.assertEqual(out["card"]["mr"], 56)  # espejo world para compatibilidad
+        self.assertEqual(out["back"]["ranks"], out["card"]["ranks"])  # export/import
+        self.assertEqual(out["vacia"]["world"], {"mr": None, "hr": None})
+        self.assertEqual(out["basura"]["world"], {"mr": 7, "hr": None})  # ranks corrupto: migra mr
 
 
 class AuthTest(unittest.TestCase):

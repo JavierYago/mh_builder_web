@@ -750,15 +750,86 @@ details.fold[open] > summary h4::after { content: "▾"; }
 
 
 /* Perfil de cazador: tarjeta «para flexear» + edición. */
-.profile-layout { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin: 18px 0; }
-.hunter-card, .profile-edit { position: relative; padding: 20px; border-radius: 10px; }
-.hunter-card h2, .profile-edit h2 { margin: 4px 0 14px; }
-.hunter-card dl { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0; }
-.hunter-card dt { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
-.hunter-card dd { margin: 2px 0 0; font-size: 20px; font-weight: 700; }
+.profile-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 18px; margin: 18px 0; align-items: start; }
+.hunter-card, .profile-edit { position: relative; padding: 24px; border-radius: 10px; }
+.hunter-card h2, .profile-edit h2 { margin: 4px 0 14px; color: var(--bronze-light); text-shadow: 0 2px 0 #000; }
 .profile-stamp { top: 18px; right: 16px; transform: rotate(-9deg); }
-.profile-hunted { margin: 16px 0 0; padding-left: 18px; }
-.profile-edit { display: grid; gap: 12px; align-content: start; }
-.profile-edit label { display: grid; gap: 4px; font-weight: 600; }
-.profile-edit input, .profile-edit select { padding: 9px 11px; border-radius: 6px; border: 1px solid var(--bronze); background: rgba(0,0,0,.25); color: inherit; font: inherit; }
+
+/* Botones de perfil/cuenta: placas del gremio, no chips sueltos */
+.pf-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 10px 18px; border: 1px solid var(--bronze-dark); border-radius: 6px; cursor: pointer;
+  background: linear-gradient(180deg, #3a2a1c, #241710); color: var(--text);
+  font: 700 14px var(--font-data); letter-spacing: .06em; text-transform: uppercase;
+  box-shadow: var(--emboss); transition: border-color .2s, transform .15s, filter .2s; }
+.pf-btn:hover:not(:disabled) { border-color: var(--bronze-light); transform: translateY(-1px); }
+.pf-btn:disabled { opacity: .4; cursor: default; }
+.pf-btn-primary { background: linear-gradient(180deg, var(--bronze-light), var(--bronze) 60%, var(--bronze-dark)); color: var(--ink); border-color: var(--bronze-dark); }
+.pf-btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+.pf-btn-danger:hover:not(:disabled) { border-color: var(--sharpness-red); color: #f3b2b6; }
+.pf-btn-ghost { background: transparent; color: var(--muted); box-shadow: none; }
+
+/* Toolbar de perfiles e importar/exportar */
+.pf-toolbar { display: flex; align-items: end; gap: 18px; flex-wrap: wrap; padding: 16px 20px; border-radius: 10px; margin: 22px 0 4px; }
+.pf-select-label { display: grid; gap: 6px; font: 700 11px var(--font-data); letter-spacing: .22em; text-transform: uppercase; color: var(--muted); }
+.pf-select-label .search { min-width: 220px; }
+.pf-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-left: auto; }
+.pf-actions-sep { width: 1px; align-self: stretch; background: linear-gradient(180deg, transparent, var(--bronze-dark), transparent); margin: 0 2px; }
 .pf-import { cursor: pointer; }
+.pf-msg { flex-basis: 100%; color: var(--bronze-light); font-weight: 600; min-height: 1em; }
+.pf-msg:empty { display: none; }
+
+/* Tarjeta de cazador */
+.hunter-card { overflow: hidden; }
+.hunter-card::before { content: ""; position: absolute; inset: 8px; border: 1px solid #c5a05933; border-radius: 6px; pointer-events: none; }
+.pf-card-head h2 { font-size: clamp(30px, 4vw, 42px); margin: 2px 0 0; letter-spacing: .06em; }
+.pf-card-weapon { margin: 2px 0 0; color: var(--bronze); font: 700 15px var(--font-data); letter-spacing: .18em; text-transform: uppercase; }
+.pf-card-total { display: flex; align-items: baseline; gap: 12px; margin: 18px 0 14px; padding: 10px 14px;
+  background: #0000006b; box-shadow: var(--sunken); border-left: 3px solid var(--bronze); }
+.pf-card-total span { font: 700 11px var(--font-data); letter-spacing: .24em; text-transform: uppercase; color: var(--muted); }
+.pf-card-total b { font-size: 30px; color: var(--bronze-light); font-variant-numeric: tabular-nums; }
+.pf-games { display: grid; gap: 10px; }
+.pf-game { padding: 12px 14px; background: #00000059; box-shadow: var(--sunken);
+  border-left: 3px solid var(--game-accent, var(--bronze)); }
+.pf-game h3 { margin: 0 0 8px; font-size: 15px; letter-spacing: .14em; text-transform: uppercase; color: var(--text); }
+.pf-game-ranks { display: flex; gap: 26px; flex-wrap: wrap; }
+.pf-game-ranks > div { display: flex; align-items: baseline; gap: 8px; }
+.pf-game-ranks span { font: 700 11px var(--font-data); letter-spacing: .2em; color: var(--dim); }
+.pf-game-ranks b { font-size: 24px; font-variant-numeric: tabular-nums; color: var(--bronze-light); }
+.pf-game-hunted b { color: var(--game-accent, var(--bronze-light)); }
+.pf-card-empty { color: var(--muted); margin: 14px 0 0; }
+
+/* Formulario de edición agrupado por juego */
+.profile-edit { display: grid; gap: 14px; align-content: start; }
+.profile-edit label { display: grid; gap: 5px; font-weight: 600; }
+.profile-edit input, .profile-edit select { padding: 10px 12px; border-radius: 6px; border: 1px solid var(--bronze-dark);
+  background: rgba(0,0,0,.35); box-shadow: var(--sunken); color: inherit; font: inherit; width: 100%; box-sizing: border-box; }
+.profile-edit input:focus, .profile-edit select:focus { outline: none; border-color: var(--bronze-light); }
+.pf-fieldset { border: 1px solid #c5a05940; border-left: 3px solid var(--game-accent, var(--bronze));
+  border-radius: 6px; padding: 12px 14px 14px; margin: 0; background: #00000040; }
+.pf-fieldset legend { padding: 0 8px; font: 700 13px var(--font-title); letter-spacing: .14em; text-transform: uppercase; color: var(--bronze-light); }
+.pf-rank-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pf-rank-field span { font: 700 11px var(--font-data); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.pf-rank-field input { font: 700 20px var(--font-data); text-align: center; }
+.pf-save { width: 100%; padding: 13px; font-size: 15px; }
+
+/* Panel de cuenta */
+.pf-account { display: grid; grid-template-columns: 1fr auto; gap: 20px; align-items: center;
+  padding: 20px 24px; border-radius: 10px; margin-top: 18px; }
+.pf-account-text p { margin: 6px 0 0; color: var(--muted); max-width: 620px; }
+.pf-account-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+
+@media (max-width: 820px) {
+  .profile-layout { grid-template-columns: 1fr; }
+  .pf-account { grid-template-columns: 1fr; }
+  .pf-account-actions { justify-content: stretch; }
+  .pf-account-actions .pf-btn { flex: 1; }
+  .pf-actions { margin-left: 0; }
+  .pf-select-label, .pf-select-label .search { width: 100%; }
+}
+@media (max-width: 480px) {
+  .hunter-card, .profile-edit, .pf-toolbar, .pf-account { padding: 16px; }
+  .pf-actions .pf-btn { flex: 1 1 42%; }
+  .pf-actions-sep { display: none; }
+  .pf-game-ranks { gap: 16px; }
+  .profile-stamp { top: 12px; right: 10px; }
+}

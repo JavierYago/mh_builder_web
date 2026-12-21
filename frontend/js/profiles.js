@@ -28,8 +28,16 @@ const uid = () =>
   (globalThis.crypto?.randomUUID?.() ||
     `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
 
+export function emptyRanks() {
+  return {
+    world: { mr: null, hr: null },
+    rise: { mr: null, hr: null },
+    wilds: { hr: null },
+  };
+}
+
 export function emptyCard() {
-  return { name: "", weapon: "", mr: null, hr: null };
+  return { name: "", weapon: "", mr: null, hr: null, ranks: emptyRanks() };
 }
 
 export function newProfile(name = "Mi cazador", state = {}) {
@@ -50,11 +58,25 @@ export function sanitizeCard(card) {
     const n = parseInt(v, 10);
     return Number.isFinite(n) && n > 0 && n <= 999 ? n : null;
   };
+  // Rangos por juego. Migración: las tarjetas antiguas solo traían mr/hr
+  // (eran los de World/Iceborne); pasan a ranks.world. mr/hr se siguen
+  // devolviendo como espejo de world para compatibilidad con exportaciones
+  // y guardados de servidor anteriores.
+  const r = isPlainObject(c.ranks) ? c.ranks : null;
+  const game = (g, withMr) => {
+    const src = r && isPlainObject(r[g]) ? r[g] : {};
+    const out = {};
+    if (withMr) out.mr = rank(src.mr ?? (g === "world" && !r ? c.mr : null));
+    out.hr = rank(src.hr ?? (g === "world" && !r ? c.hr : null));
+    return out;
+  };
+  const ranks = { world: game("world", true), rise: game("rise", true), wilds: game("wilds", false) };
   return {
     name: String(c.name || "").slice(0, 40),
     weapon: WEAPONS_ES.includes(c.weapon) ? c.weapon : "",
-    mr: rank(c.mr),
-    hr: rank(c.hr),
+    mr: ranks.world.mr,
+    hr: ranks.world.hr,
+    ranks,
   };
 }
 

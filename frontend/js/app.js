@@ -1692,9 +1692,28 @@ async function viewProfile() {
   const card = prof.card;
   const hunted = huntedSummary(prof);
   const totalHunted = Object.values(hunted).reduce((a, b) => a + b, 0);
-  const gameNames = { world: "World / Iceborne", rise: "Rise / Sunbreak", wilds: "Wilds", outlanders: "Outlanders" };
   let auth = { enabled: false, user: null };
   try { auth = await (await fetch("/api/auth/status")).json(); } catch { /* sin servidor de cuentas */ }
+
+  const ranks = card.ranks || {};
+  const games = [
+    { id: "world", name: "World / Iceborne", accent: "var(--sharpness-green)", mr: true },
+    { id: "rise", name: "Rise / Sunbreak", accent: "var(--sharpness-red)", mr: true },
+    { id: "wilds", name: "Wilds", accent: "var(--sharpness-orange)", mr: false },
+  ];
+  const rankField = (g, kind, label) => `
+        <label class="pf-rank-field"><span>${label}</span>
+          <input name="${g.id}-${kind}" type="number" min="1" max="999" inputmode="numeric"
+            placeholder="—" value="${ranks[g.id]?.[kind] ?? ""}"></label>`;
+  const gamePanel = (g) => `
+        <section class="pf-game" style="--game-accent:${g.accent}">
+          <h3>${g.name}</h3>
+          <div class="pf-game-ranks">
+            ${g.mr ? `<div><span>RM</span><b>${ranks[g.id]?.mr ?? "—"}</b></div>` : ""}
+            <div><span>RC</span><b>${ranks[g.id]?.hr ?? "—"}</b></div>
+            <div class="pf-game-hunted"><span>Cazados</span><b>${hunted[g.id] ?? 0}</b></div>
+          </div>
+        </section>`;
 
   $app.innerHTML = `<div class="page fade-in">
     ${crumbs([["Misiones", "#/"], ["Mi perfil"]])}
@@ -1703,30 +1722,35 @@ async function viewProfile() {
       de este navegador. Exporta una copia en JSON para llevarla a otro dispositivo
       ${auth.enabled ? "o inicia sesión con Google para guardarla en tu cuenta" : ""}.</p></section>
 
-    <div class="toolbar progress-actions">
-      <label>Perfil activo
+    <section class="pf-toolbar tex-leather frame-bronze" aria-label="Gestión de perfiles">
+      <label class="pf-select-label">Perfil activo
         <select id="pf-select" class="search">
           ${profilesStore.profiles.map((x) => `<option value="${esc(x.id)}" ${x.id === prof.id ? "selected" : ""}>${esc(x.label)}</option>`).join("")}
         </select></label>
-      <button class="mon-chip" id="pf-new">Nuevo perfil</button>
-      <button class="mon-chip" id="pf-delete" ${profilesStore.profiles.length < 2 ? "disabled" : ""}>Borrar perfil</button>
-      <button class="mon-chip" id="pf-export">Exportar copia (JSON)</button>
-      <label class="mon-chip pf-import">Importar copia<input type="file" id="pf-import" accept="application/json,.json" hidden></label>
-      <span class="progress-count" id="pf-msg" role="status"></span>
-    </div>
+      <div class="pf-actions">
+        <button class="pf-btn" id="pf-new">Nuevo perfil</button>
+        <button class="pf-btn pf-btn-danger" id="pf-delete" ${profilesStore.profiles.length < 2 ? "disabled" : ""}>Borrar perfil</button>
+        <span class="pf-actions-sep" aria-hidden="true"></span>
+        <button class="pf-btn" id="pf-export">Exportar copia (JSON)</button>
+        <label class="pf-btn pf-import">Importar copia<input type="file" id="pf-import" accept="application/json,.json" hidden></label>
+      </div>
+      <span class="pf-msg" id="pf-msg" role="status"></span>
+    </section>
 
     <div class="profile-layout">
       <article class="hunter-card tex-leather frame-bronze" aria-label="Tarjeta de cazador">
         ${totalHunted ? '<span class="hunt-stamp-mark profile-stamp" aria-hidden="true">CAZADO</span>' : ""}
-        <div class="eyebrow">Tarjeta de cazador</div>
-        <h2>${esc(card.name || prof.label)}</h2>
-        <dl>
-          <div><dt>Arma principal</dt><dd>${esc(card.weapon || "Sin indicar")}</dd></div>
-          <div><dt>Rango Maestro (RM)</dt><dd>${card.mr ?? "—"}</dd></div>
-          <div><dt>Rango de Cazador (RC)</dt><dd>${card.hr ?? "—"}</dd></div>
-          <div><dt>Monstruos cazados</dt><dd>${totalHunted}</dd></div>
-        </dl>
-        ${Object.keys(hunted).length ? `<ul class="profile-hunted">${Object.entries(hunted).map(([g, n]) => `<li>${esc(gameNames[g] || g)}: <b>${n}</b> cazados</li>`).join("")}</ul>` : "<p>Aún no has marcado monstruos en «Mi progreso».</p>"}
+        <header class="pf-card-head">
+          <div class="eyebrow">Tarjeta de cazador</div>
+          <h2>${esc(card.name || prof.label)}</h2>
+          <p class="pf-card-weapon">${esc(card.weapon || "Arma principal sin indicar")}</p>
+        </header>
+        <div class="pf-card-total"><span>Monstruos cazados</span><b>${totalHunted}</b></div>
+        <div class="pf-games">
+          ${games.map(gamePanel).join("")}
+          ${hunted.outlanders ? `<section class="pf-game" style="--game-accent:var(--sharpness-blue)"><h3>Outlanders</h3><div class="pf-game-ranks"><div class="pf-game-hunted"><span>Cazados</span><b>${hunted.outlanders}</b></div></div></section>` : ""}
+        </div>
+        ${totalHunted ? "" : '<p class="pf-card-empty">Aún no has marcado monstruos en «Mi progreso».</p>'}
       </article>
 
       <form class="profile-edit tex-leather frame-bronze" id="pf-form">
@@ -1736,23 +1760,29 @@ async function viewProfile() {
           <option value="">Sin indicar</option>
           ${WEAPONS_ES.map((w) => `<option ${w === card.weapon ? "selected" : ""}>${esc(w)}</option>`).join("")}
         </select></label>
-        <label>Rango Maestro (RM)<input name="mr" type="number" min="1" max="999" inputmode="numeric" value="${card.mr ?? ""}"></label>
-        <label>Rango de Cazador (RC)<input name="hr" type="number" min="1" max="999" inputmode="numeric" value="${card.hr ?? ""}"></label>
-        <button class="mon-chip" type="submit">Guardar tarjeta</button>
+        ${games.map((g) => `
+        <fieldset class="pf-fieldset" style="--game-accent:${g.accent}">
+          <legend>${g.name}</legend>
+          <div class="pf-rank-grid">
+            ${g.mr ? rankField(g, "mr", "Rango Maestro (RM)") : ""}
+            ${rankField(g, "hr", "Rango de Cazador (RC)")}
+          </div>
+        </fieldset>`).join("")}
+        <button class="pf-btn pf-btn-primary pf-save" type="submit">Guardar tarjeta</button>
       </form>
     </div>
 
-    <section class="missing-panel tex-leather frame-bronze">
-      <div><div class="eyebrow">Cuenta</div>
+    <section class="pf-account tex-leather frame-bronze" aria-label="Cuenta">
+      <div class="pf-account-text"><div class="eyebrow">Cuenta</div>
       ${auth.enabled
         ? auth.user
-          ? `<p>Sesión iniciada como <b>${esc(auth.user.name || "cazador")}</b>. Puedes guardar este perfil en tu cuenta o recuperar el guardado; al recuperar se sustituye el estado del perfil activo de este navegador.</p>`
+          ? `<p>Sesión iniciada como <b>${esc(auth.user.name || "cazador")}</b>. Guarda este perfil en tu cuenta para recuperarlo en cualquier dispositivo; al recuperar se sustituye el estado del perfil activo de este navegador.</p>`
           : "<p>Inicia sesión con Google para guardar tu perfil en tu cuenta y recuperarlo en cualquier dispositivo. Tus perfiles locales no se borran.</p>"
         : "<p>El inicio de sesión con Google no está activado en este servidor; tus perfiles locales funcionan igual. Exporta copias en JSON como respaldo.</p>"}
       </div>
-      <div class="missing-chips">
-        ${auth.enabled && !auth.user ? '<a class="mon-chip" href="/auth/google/login">Iniciar sesión con Google</a>' : ""}
-        ${auth.enabled && auth.user ? '<button class="mon-chip" id="pf-push">Guardar en mi cuenta</button><button class="mon-chip" id="pf-pull">Recuperar de mi cuenta</button><button class="mon-chip" id="pf-logout">Cerrar sesión</button>' : ""}
+      <div class="pf-account-actions">
+        ${auth.enabled && !auth.user ? '<a class="pf-btn pf-btn-primary" href="/auth/google/login">Iniciar sesión con Google</a>' : ""}
+        ${auth.enabled && auth.user ? '<button class="pf-btn pf-btn-primary" id="pf-push">Guardar en mi cuenta</button><button class="pf-btn" id="pf-pull">Recuperar de mi cuenta</button><button class="pf-btn pf-btn-ghost" id="pf-logout">Cerrar sesión</button>' : ""}
       </div>
     </section>
   </div>`;
@@ -1798,7 +1828,11 @@ async function viewProfile() {
   document.getElementById("pf-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    prof.card = sanitizeCard({ name: fd.get("name"), weapon: fd.get("weapon"), mr: fd.get("mr"), hr: fd.get("hr") });
+    prof.card = sanitizeCard({ name: fd.get("name"), weapon: fd.get("weapon"), ranks: {
+      world: { mr: fd.get("world-mr"), hr: fd.get("world-hr") },
+      rise: { mr: fd.get("rise-mr"), hr: fd.get("rise-hr") },
+      wilds: { hr: fd.get("wilds-hr") },
+    } });
     if (prof.card.name) prof.label = prof.card.name;
     persistProfiles(); route(true);
   });
@@ -1817,7 +1851,7 @@ async function viewProfile() {
     const data = await sync("/api/profile/state", {}, "Perfil recuperado de tu cuenta.");
     if (!data?.profile) return;
     const idx = profilesStore.profiles.findIndex((x) => x.id === prof.id);
-    profilesStore.profiles[idx] = { ...data.profile, id: prof.id };
+    profilesStore.profiles[idx] = { ...data.profile, id: prof.id, card: sanitizeCard(data.profile.card) };
     persistProfiles(); cache.clear(); route(true);
   });
   document.getElementById("pf-logout")?.addEventListener("click", async () => {
