@@ -8,8 +8,10 @@
    Tapones, Antiviento, Antitemblores, resistencias...
 4. Rango: bajo / alto / maestro limita el equipo a la rareza máxima de ese rango.
 """
+import copy
 import json
 import threading
+import time
 import unicodedata
 from collections import Counter, OrderedDict
 from statistics import mean
@@ -172,18 +174,63 @@ def _top3(values):
     return mean(vals) if vals else 0
 
 
-# Rangos que la fuente no trae: Kulve Taroth tiene cerco de Rango Alto (donde
-# salen las Kjárr) Y misión de evento de Rango Maestro («Eterna codicia», se
-# abate). Sin esto solo dejaba elegir equipo de rango alto a un jugador RM.
+# Rangos de MISIÓN que la fuente no trae: Kulve Taroth tiene cerco de Rango
+# Alto (donde salen las Kjárr) Y misión de evento de Rango Maestro («Eterna
+# codicia», se abate). Sin esto solo dejaba elegir equipo de rango alto a un
+# jugador RM.
 EXTRA_RANKS = {("world", "Kulve Taroth"): ["master"]}
 
+_RANK_ORDER = ("low", "high", "master")
 
-def monster_ranks(m: dict) -> list:
-    ranks = json.loads(m["ranks"]) if isinstance(m.get("ranks"), str) else list(m.get("ranks") or [])
+
+def quest_ranks(m: dict) -> list:
+    """Rangos en los que el monstruo tiene misión de verdad.
+
+    Es lo que enseñan las pastillas RB/RA/RM de la lista: Bégimo solo RA
+    (colaboración sin versión RM en Iceborne), Kulve RA+RM. Nunca se inventa
+    una misión RM que no existe."""
+    raw = m.get("quest_ranks")
+    if raw is None:
+        raw = m.get("ranks")
+    ranks = json.loads(raw) if isinstance(raw, str) else list(raw or [])
     for r in EXTRA_RANKS.get((m.get("game_id"), m.get("name")), []):
         if r not in ranks:
             ranks.append(r)
-    return ranks
+    return [r for r in _RANK_ORDER if r in ranks]
+
+
+def monster_ranks(m: dict) -> list:
+    """Compatibilidad: siempre fueron los rangos de misión (ver quest_ranks)."""
+    return quest_ranks(m)
+
+
+def build_ranks(m: dict) -> list:
+    """Rangos de EQUIPO con los que se puede pedir build contra este monstruo.
+
+    Regla general para juegos con expansión de Rango Maestro (World/Rise):
+    si el monstruo tiene misión de Rango Alto pero ninguna de Rango Maestro
+    (Bégimo, Nergigante, Deviljho, Leshen...: en Iceborne los sustituyeron
+    variantes o son colaboraciones solo RA), un jugador RM puede llevar su
+    equipo RM a esa misión RA, así que «master» es un rango de equipo válido
+    aunque no sea rango de misión. En Wilds (sin RM) no cambia nada."""
+    ranks = quest_ranks(m)
+    if ("master" in RANK_EXPANSION.get(m.get("game_id"), {})
+            and "high" in ranks and "master" not in ranks):
+        ranks = ranks + ["master"]
+    return [r for r in _RANK_ORDER if r in ranks]
+
+
+def master_gear_only(m: dict) -> bool:
+    """True si RM solo es rango de equipo: no hay misión RM de este monstruo."""
+    return "master" in build_ranks(m) and "master" not in quest_ranks(m)
+
+
+def rank_context(m: dict, rank: str) -> dict:
+    """Qué significa `rank` para este monstruo: misión y equipo por separado."""
+    gear_only = rank == "master" and master_gear_only(m)
+    return dict(build_rank=rank,
+                quest_rank="high" if gear_only else rank,
+                master_gear_only=gear_only)
 
 
 def load_monster(conn, monster_id: int) -> dict | None:
@@ -191,7 +238,11 @@ def load_monster(conn, monster_id: int) -> dict | None:
     if not row:
         return None
     m = dict(row)
-    m["ranks"] = monster_ranks(m)
+    m["quest_ranks"] = quest_ranks(m)
+    m["build_ranks"] = build_ranks(m)
+    m["master_gear_only"] = master_gear_only(m)
+    # `ranks` se mantiene como alias de los rangos de misión por compatibilidad.
+    m["ranks"] = m["quest_ranks"]
     m["threats"] = threats_for(m["name"], json.loads(m["threats"]))
     m["notes"] = json.loads(m.get("notes") or "[]")
     m["hitzones"] = [dict(r) for r in conn.execute("SELECT * FROM monster_hitzones WHERE monster_id=?", (monster_id,))]
@@ -812,7 +863,8 @@ ELEMENT_MANTLE = {"fireblight": "ignifugo", "thunderblight": "repelerrayos",
 
 
 def recommend_mantles(m: dict, rank: str, player_rank: int | None,
-                      weapon_type: str) -> tuple[list[dict], str | None]:
+                      weapon_type: str, exclude: frozenset = frozenset(),
+                      prefer_temporal: bool = True) -> tuple[list[dict], str | None]:
     """Los dos mantos recomendados contra este monstruo, alcanzables a su rango.
 
     Solo World tiene mantos. En Rango Maestro se asumen desbloqueados los de
@@ -833,8 +885,12 @@ def recommend_mantles(m: dict, rank: str, player_rank: int | None,
 
     scored: dict[str, float] = {}
     def add(key, score):
-        scored[key] = max(scored.get(key, 0), score)
-    add("temporal", 10)
+        if key not in exclude:
+            scored[key] = max(scored.get(key, 0), score)
+    # En dúo el manto temporal lo lleva uno (normalmente el que va más
+    # seguro); el otro se queda con firmeza/evasión/elemental, que además
+    # se complementan mejor que dos temporales descoordinados.
+    add("temporal", 10 if prefer_temporal else 6)
     for threat, key in ELEMENT_MANTLE.items():
         if threat in threats:
             score = 9 if m["name"] in ("Safi'jiiva", "Kulve Taroth", "Alatreon",
@@ -872,17 +928,26 @@ def explain(m: dict, rank: str, build: dict, target: dict, weapon_type: str,
     weak = sorted(((e, m["weaknesses"].get(("element", e), 0)) for e in ELEMENTS), key=lambda x: -x[1])
     top = [f"{ELEM_ES[e]} ({'★' * s})" for e, s in weak if s >= 2]
     name = m["name_es"] or m["name"]
+    ctx = rank_context(m, rank)
+    # «Equipo RM» sin misión RM (Bégimo, Nergigante...): decir «en Rango
+    # Maestro» inventaría una misión que no existe. La misión es RA y lo RM
+    # es solo el equipo que llevas puesto.
+    heading = (f"{name} (misión de Rango Alto, equipo de Rango Maestro)"
+               if ctx["master_gear_only"] else f"{name} en {RANK_ES[rank]}")
     if m["name"] == "Kulve Taroth":
         # La debilidad cambia con el manto dorado: decir solo «débil a hielo»
         # (estrellas de la fuente) esconde la mitad de la cacería.
-        out.append(f"{name} en {RANK_ES[rank]}: débil a rayo con el manto dorado "
+        out.append(f"{heading}: débil a rayo con el manto dorado "
                    "y a hielo sin el manto.")
     elif m["name"] == "Alatreon":
-        out.append(f"{name} en {RANK_ES[rank]}: débil a hielo si empieza en estado "
+        out.append(f"{heading}: débil a hielo si empieza en estado "
                    "fuego (misión especial) y a fuego si empieza en estado hielo "
                    "(misión de evento).")
     else:
-        out.append(f"{name} en {RANK_ES[rank]}: " + (f"débil a {', '.join(top)}." if top else "sin debilidades elementales marcadas."))
+        out.append(f"{heading}: " + (f"débil a {', '.join(top)}." if top else "sin debilidades elementales marcadas."))
+    if ctx["master_gear_only"]:
+        out.append(f"{name} solo tiene misión de Rango Alto, no de Rango Maestro: "
+                   "si quieres una build con equipo de Rango Maestro, es esta.")
     out.extend(m.get("notes") or [])
     if m["name"] == "Kulve Taroth":
         if rank == "master":
@@ -1071,6 +1136,172 @@ def talisman_cache_key(owned_talismans, talismans_only):
     return (items, bool(talismans_only))
 
 
+# ------------------------------------------------------------------ modo dúo
+# Dos cazadores contra el mismo monstruo: las builds se calculan juntas con
+# papeles repartidos, no dos builds de solitario pegadas.
+#  * Estado: lo lleva uno solo (el que menos daño estimado pierde al pasar a
+#    un arma de estado) y el otro va a daño elemental/físico sin estado. Si
+#    forzar estado cuesta demasiado, no se fuerza y se dice con el número.
+#  * Seguridad: uno va más seguro (Bonus salud + Protección divina como
+#    suelos, manto temporal) y el otro a daño/romper partes.
+#  * Partes: objetivo por alcance de clase usando las zonas de golpe reales.
+#  * Mantos complementarios: nada de repetir el mismo par si hay alternativa.
+STATUS_ES = {"poison": "Veneno", "paralysis": "Parálisis", "sleep": "Sueño",
+             "blast": "Nitro"}
+# Umbral de pérdida de daño estimado de arma que compensa llevar estado:
+# con debilidad ★★★ el estado se aplica a menudo y compensa perder más.
+DUO_STATUS_MAX_LOSS = {3: 20.0, 2: 15.0}
+# Valor de control al elegir entre estados: dormir/paralizar abre ventana a
+# los dos; el veneno solo suma daño con el tiempo.
+DUO_STATUS_VALUE = {"sleep": -3.0, "paralysis": -3.0, "blast": 0.0, "poison": 2.0}
+
+
+def _duo_adjuster(base_adjust, duo_role: dict | None, rank: str, data):
+    """Envuelve el adjuster de cacería con los suelos/pesos del papel dúo."""
+    if not duo_role:
+        return base_adjust
+
+    def adjust(weights, weapon):
+        w = dict(base_adjust(weights, weapon))
+        floors = dict(w.pop("_floors", {}) or {})
+
+        def floor(skill, level, penalty):
+            if skill in data.skill_by_name:
+                cur = floors.get(skill)
+                if cur is None or level > cur[0]:
+                    floors[skill] = (level, penalty)
+
+        # En multijugador los golpes del compañero te interrumpen: Mejora de
+        # balance 1 para los dos, como en los cercos.
+        floor("Flinch Free", 1, 10.0)
+        w["Flinch Free"] = max(w.get("Flinch Free", 0), 0.9)
+        if duo_role.get("safe"):
+            # El seguro: suelos de supervivencia por encima del daño, sin
+            # pisar los suelos núcleo/defensa por monstruo (penalización
+            # menor que Bonus salud/rompe-partes de cerco).
+            if rank in ("high", "master"):
+                floor("Health Boost", 3, 14.0)
+            floor("Divine Blessing", 3, 9.0)
+            w["Divine Blessing"] = max(w.get("Divine Blessing", 0), 1.2)
+            w["Health Boost"] = max(w.get("Health Boost", 0), 1.4)
+            w["Evade Window"] = max(w.get("Evade Window", 0), 0.9)
+        status = duo_role.get("status")
+        if status in meta.STATUS_SKILL:
+            w[meta.STATUS_SKILL[status]] = max(
+                w.get(meta.STATUS_SKILL[status], 0), 2.0)
+            w["Critical Status"] = max(w.get("Critical Status", 0), 1.0)
+        if duo_role.get("partbreaker"):
+            w["Partbreaker"] = max(w.get("Partbreaker", 0), 1.7)
+            floor("Partbreaker", 2, 7.0)
+        if floors:
+            w["_floors"] = floors
+        return w
+
+    return adjust
+
+
+# Nombres de parte de la fuente (inglés) -> español de España del juego.
+# Lo que no esté aquí se enseña tal cual viene de la fuente, sin inventar.
+PART_ES = {
+    "Head": "Cabeza", "Horn": "Cuerno", "Horns": "Cuernos", "Neck": "Cuello",
+    "Body": "Cuerpo", "Torso": "Torso", "Chest": "Pecho", "Belly": "Barriga",
+    "Abdomen": "Abdomen", "Back": "Espalda", "Hip": "Cadera", "Rear": "Trasero",
+    "Behind": "Parte trasera", "Tail": "Cola", "Tail Tip": "Punta de la cola",
+    "Lower Tail": "Cola baja", "Wing": "Ala", "Wings": "Alas",
+    "Left Wing": "Ala izquierda", "Right Wing": "Ala derecha",
+    "Leg": "Pata", "Legs": "Patas", "Foreleg": "Pata delantera",
+    "Forelegs": "Patas delanteras", "Front Legs": "Patas delanteras",
+    "Hindleg": "Pata trasera", "Hindlegs": "Patas traseras",
+    "Hind Leg": "Pata trasera", "Hind Legs": "Patas traseras",
+    "Forearm": "Antebrazo", "Forearms": "Antebrazos", "Arm": "Brazo",
+    "Arms": "Brazos", "Claw": "Garra", "Claws": "Garras",
+    "Left Arm": "Brazo izquierdo", "Right Arm": "Brazo derecho",
+    "Left Claw": "Garra izquierda", "Right Claw": "Garra derecha",
+    "Left Leg": "Pata izquierda", "Right Leg": "Pata derecha",
+    "Left Foreleg": "Pata delantera izquierda",
+    "Right Foreleg": "Pata delantera derecha",
+    "Forelimbs": "Patas delanteras", "Forefeet": "Pies delanteros",
+    "Hindfeet": "Pies traseros", "Jaw": "Mandíbula", "Snout": "Hocico",
+    "Crest": "Cresta", "Mane": "Melena", "Ears": "Orejas",
+    "Antenna": "Antena", "Antennae": "Antenas", "Fin": "Aleta",
+    "Fins": "Aletas", "Dorsal Fin": "Aleta dorsal", "Shell": "Caparazón",
+    "Body / Forelimb / Tail": "Cuerpo / pata delantera / cola",
+    "Abdomen/Hind Leg": "Abdomen/pata trasera", "Body/Back": "Cuerpo/espalda",
+    "Lower Body": "Cuerpo bajo", "Lower Neck": "Cuello bajo",
+    "Head Bone": "Hueso de la cabeza", "Back Bone": "Hueso de la espalda",
+}
+_HIGH_PART = ("tail", "back", "wing", "horn", "crest", "antenna", "fin", "head")
+_LOW_PART = ("leg", "foot", "feet", "arm", "body", "belly", "abdomen", "chest", "hip")
+# Alcance por clase: cuánto suma/resta una parte alta o baja al objetivo.
+# El glaive vive en el aire (cola/espalda/alas); las espadas dobles pegan
+# abajo (patas/cuerpo) y la cabeza solo cuando cae. Impacto busca cabeza.
+DUO_REACH = {
+    "insect-glaive": (12, -4), "dual-blades": (-10, 10),
+    "sword-and-shield": (-8, 8), "hammer": (4, 0), "hunting-horn": (4, 0),
+    "great-sword": (6, 0), "long-sword": (6, 0), "switch-axe": (5, 0),
+    "charge-blade": (5, 0), "lance": (2, 2), "gunlance": (2, 2),
+    "bow": (8, 0), "light-bowgun": (8, 0), "heavy-bowgun": (8, 0),
+}
+
+
+def part_es(part: str) -> str:
+    base = (part or "").split(" (")[0].strip()
+    return PART_ES.get(base, base)
+
+
+def _duo_part_scores(m: dict, weapon_type: str, element: str | None) -> list[dict]:
+    """Partes objetivo puntuadas para una clase: zona de golpe real de su
+    tipo de daño + elemento del arma + alcance de la clase."""
+    dt = optimizer.damage_type(weapon_type)
+    high_bonus, low_bonus = DUO_REACH.get(weapon_type, (0, 0))
+    out = []
+    for h in combat_hitzones(m["hitzones"]):
+        part = h["part"] or ""
+        if not part:
+            continue
+        base = part.split(" (")[0].strip().lower()
+        reach = 0
+        if any(k in base for k in _HIGH_PART):
+            reach += high_bonus
+        if any(k in base for k in _LOW_PART):
+            reach += low_bonus
+        if weapon_type in ("hammer", "hunting-horn") and "head" in base:
+            reach += 12  # aturdir: la cabeza es su trabajo en dúo
+        phys = h[dt] or 0
+        elem = (h[element] or 0) if element in ELEMENTS else 0
+        out.append(dict(part=part, part_es=part_es(part), phys=phys, elem=elem,
+                        reach=reach, score=round(phys + elem * 0.35 + reach, 1)))
+    return sorted(out, key=lambda x: -x["score"])
+
+
+def _duo_part_roles(m: dict, hunters: list[dict]) -> None:
+    """Asigna parte principal distinta a cada cazador (la pareja que más
+    suma) y una secundaria; si solo hay una parte útil, se comparte y se
+    dice en el plan."""
+    scored = [_duo_part_scores(m, h["weapon_type"],
+                               (h["build"]["weapon"].get("element") or "").lower())
+              for h in hunters]
+    if not all(scored):
+        for h in hunters:
+            h["parts"] = []
+        return
+    best = None
+    for a in scored[0][:4]:
+        for b in scored[1][:4]:
+            total = a["score"] + b["score"] - (25 if a["part"] == b["part"] else 0)
+            if best is None or total > best[0]:
+                best = (total, a, b)
+    primaries = [best[1], best[2]]
+    for i, h in enumerate(hunters):
+        parts = [dict(primaries[i], primary=True)]
+        secondary = next((x for x in scored[i]
+                          if x["part"] not in (primaries[0]["part"],
+                                               primaries[1]["part"])), None)
+        if secondary:
+            parts.append(dict(secondary, primary=False))
+        h["parts"] = parts
+
+
 class HuntService:
     """Calcula builds contra monstruos bajo demanda, con caché en memoria."""
 
@@ -1134,7 +1365,7 @@ class HuntService:
         first_hunt = first_hunt and monster_id not in hunted
         conn = self._conn_factory()
         m = load_monster(conn, monster_id)
-        if not m or rank not in m["ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
+        if not m or rank not in m["build_ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
             return None
         data = self._game_data(conn, m["game_id"])
         tier, exps, _excludes, _info = rank_tier(m["game_id"], rank, player_rank)
@@ -1183,7 +1414,7 @@ class HuntService:
         first_hunt = first_hunt and monster_id not in hunted
         conn = self._conn_factory()
         m = load_monster(conn, monster_id)
-        if not m or rank not in m["ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
+        if not m or rank not in m["build_ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
             return None
         data = self._game_data(conn, m["game_id"])
         tier, exps, excludes, _info = rank_tier(m["game_id"], rank, player_rank)
@@ -1523,7 +1754,8 @@ class HuntService:
               first_hunt: bool = True, hunted: frozenset = frozenset(),
               weapon_id: int | None = None,
               owned_talismans: list | None = None,
-              talismans_only: bool = False) -> dict | None:
+              talismans_only: bool = False,
+              duo_role: dict | None = None) -> dict | None:
         """first_hunt (por defecto True): aún no has cazado a este monstruo, así que su
         propio equipo no puede formar parte de la build para derrotarlo por primera vez.
         missing: exclusiones manuales extra (compatibilidad). hunted: especiales que el
@@ -1547,16 +1779,17 @@ class HuntService:
             data0 = self._game_data(conn, game)
             defaults = default_not_hunted(data0, game, rank, player_rank)
             relevant_hunted = hunted & (defaults | {monster_id})
+        duo_key = tuple(sorted((k, str(v)) for k, v in (duo_role or {}).items())) or None
         key = (monster_id, rank, weapon_type, tier_idx, player_rank, missing - hunted,
                first_hunt, relevant_hunted, weapon_id,
                tuple(sorted(owned_decos.items())) if owned_decos is not None else None,
-               talisman_cache_key(owned_talismans, talismans_only))
+               talisman_cache_key(owned_talismans, talismans_only), duo_key)
         with self._key_lock(key):
             hit = self._cache_get(key)
             if hit is not None:
                 return hit
             m = load_monster(conn, monster_id)
-            if not m or rank not in m["ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
+            if not m or rank not in m["build_ranks"] or rank not in RANK_EXPANSION.get(m["game_id"], {}):
                 return None
             data = self._game_data(conn, m["game_id"])
             tier, exps, excludes, info = rank_tier(m["game_id"], rank, player_rank)
@@ -1595,7 +1828,8 @@ class HuntService:
                     ptarget["defense_plan"] = plan
                     pres = optimizer.optimize(
                         data, tier, exps, weapon_type, excludes, target=ptarget,
-                        adjust=_adjuster(m["game_id"], ptarget, weapon_type, m["name"], plan),
+                        adjust=_duo_adjuster(_adjuster(m["game_id"], ptarget, weapon_type, m["name"], plan),
+                                             duo_role, rank, data),
                         owned_decos=owned_decos, element=phase["element"],
                         owned_talismans=owned_talismans,
                         talismans_only=talismans_only)
@@ -1616,16 +1850,25 @@ class HuntService:
                     res = None  # sin build principal; cae al cálculo normal
             if not phase_builds or res is None:
                 res = optimizer.optimize(data, tier, exps, weapon_type, excludes, target=target,
-                                         adjust=_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
+                                         adjust=_duo_adjuster(_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
+                                                              duo_role, rank, data),
                                          owned_decos=owned_decos,
                                          owned_talismans=owned_talismans,
-                                         talismans_only=talismans_only)
+                                         talismans_only=talismans_only,
+                                         element=(duo_role or {}).get("status")
+                                         if m["name"] not in PHASE_MONSTERS else None,
+                                         element_required=bool((duo_role or {}).get("status"))
+                                         and m["name"] not in PHASE_MONSTERS,
+                                         exclude_elements=set(optimizer.STATUS)
+                                         if (duo_role or {}).get("avoid_status")
+                                         and m["name"] not in PHASE_MONSTERS else None)
             if weapon_id is not None:
                 # Arma fijada por el jugador: manda sobre la recomendada (y
                 # sobre el elemento forzado de la fase principal). El panel de
                 # fases sigue mostrando la recomendación por fase.
                 res = optimizer.optimize(data, tier, exps, weapon_type, excludes, target=target,
-                                         adjust=_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
+                                         adjust=_duo_adjuster(_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
+                                                              duo_role, rank, data),
                                          owned_decos=owned_decos, weapon_id=weapon_id,
                                          owned_talismans=owned_talismans,
                                          talismans_only=talismans_only)
@@ -1686,14 +1929,37 @@ class HuntService:
                     f"valorado en el modelo y aun así no compensa la diferencia de daño; "
                     f"si tu grupo va justo de drenaje de energía, la de draco sigue siendo "
                     f"válida. Detalle en «Por qué esta arma».")
+            ctx = rank_context(m, rank)
             if player_rank is not None:
                 note = (f"Con {info['rank_label']} {player_rank} puedes forjar equipo de hasta rareza {info['max_rarity']} "
                         f"({info['tier_title']}).")
                 if info["too_low"]:
-                    note = (f"Las misiones de {RANK_ES[rank]} piden al menos {info['rank_label']} {info['min_rank_for_quest']}: "
-                            f"se muestra el equipo de esa etapa.")
+                    # Con equipo RM sin misión RM no hay «misiones de Rango
+                    # Maestro» que pidan nada: lo que pide rango es el equipo.
+                    note = ((f"El equipo de Rango Maestro pide al menos {info['rank_label']} "
+                             f"{info['min_rank_for_quest']}: se muestra el equipo de esa etapa.")
+                            if ctx["master_gear_only"] else
+                            (f"Las misiones de {RANK_ES[rank]} piden al menos {info['rank_label']} {info['min_rank_for_quest']}: "
+                             f"se muestra el equipo de esa etapa."))
                 build["explanation"].insert(1, note)
             build["tier"] = info
+            # Misión y equipo por separado, para que la interfaz no tenga que
+            # adivinar si «master» es misión real (Kulve) o solo equipo (Bégimo).
+            build["quest_rank"] = ctx["quest_rank"]
+            build["build_rank"] = ctx["build_rank"]
+            build["master_gear_only"] = ctx["master_gear_only"]
+            if duo_role:
+                lv = {x["name"]: x["level"] for x in build["skills"]}
+                build["duo_role"] = dict(
+                    status=duo_role.get("status"),
+                    avoid_status=bool(duo_role.get("avoid_status")),
+                    safe=bool(duo_role.get("safe")),
+                    partbreaker=bool(duo_role.get("partbreaker")),
+                    weapon_element=(build["weapon"].get("element") or "").lower() or None,
+                    health_boost=lv.get("Health Boost", 0),
+                    divine_blessing=lv.get("Divine Blessing", 0),
+                    flinch_free=lv.get("Flinch Free", 0),
+                    partbreaker_level=lv.get("Partbreaker", 0))
             build["assumed_not_hunted"] = [
                 dict(id=i, name=data.monsters[i]["name"],
                      name_es=data.monsters[i]["name_es"],
@@ -1702,3 +1968,270 @@ class HuntService:
                 for i in sorted(assumed)]
             self._cache_put(key, build)
             return build
+
+    # -------------------------------------------------------------- modo dúo
+    def _duo_weapon_estimates(self, monster_id, rank, hunters, missing,
+                              first_hunt, hunted):
+        """Mejor arma y mejor arma de cada estado por cazador, con el daño
+        estimado del modelo. Es lo que decide quién lleva estado sin tener
+        que calcular builds extra: solo se calculan las dos finales."""
+        out = []
+        for h in hunters:
+            stage = self._stage(monster_id, rank, h["player_rank"], missing,
+                                first_hunt, hunted)
+            if not stage:
+                return None
+            m, data, tier, exps, excludes, blocked, target, _plan = stage
+            tier = dict(tier, blocked=blocked)
+            pool = [w for w in data.weapons
+                    if w["weapon_type_id"] == h["weapon_type"]
+                    and optimizer._allowed(w, tier, exps, excludes)
+                    and (w["extra"].get("category") not in optimizer.RANDOM_CATEGORIES
+                         or w["name"].startswith(("Kjárr", "Kjarr")))
+                    and (w["attack_raw"] or 0) > 0]
+            if not pool:
+                return None
+            ranked = sorted(pool, key=lambda w: -optimizer.weapon_power(w, target)[0])
+            best = ranked[0]
+            best_power = optimizer.weapon_power(best, target)[0]
+            by_status = {}
+            for status in STATUS_ES:
+                cand = next((w for w in ranked
+                             if (w["element"] or "").lower() == status
+                             and w["element_value"] and not w["element_hidden"]), None)
+                if cand:
+                    power = optimizer.weapon_power(cand, target)[0]
+                    by_status[status] = dict(
+                        weapon=cand["name_es"] or cand["name"], power=round(power, 1),
+                        loss_pct=round((1 - power / best_power) * 100, 1)
+                        if best_power else 100.0)
+            out.append(dict(best_weapon=best["name_es"] or best["name"],
+                            best_power=round(best_power, 1), by_status=by_status))
+        return out
+
+    def duo(self, monster_id: int, rank: str, player_weapon: str,
+            partner_weapon: str, player_rank: int | None = None,
+            partner_rank: int | None = None, missing: frozenset = frozenset(),
+            owned_decos: dict | None = None, first_hunt: bool = True,
+            hunted: frozenset = frozenset(), owned_talismans: list | None = None,
+            talismans_only: bool = False, safer: str = "partner") -> dict | None:
+        """Builds de dúo con papeles repartidos contra un monstruo.
+
+        Tu build respeta tu progreso/inventario; la del compañero usa el
+        mismo desbloqueo de progreso pero sin inventario de adornos propio
+        (adornos ideales del rango, supuesto realista) y su propio rango.
+        safer: quién va más seguro, «player», «partner» o «none»."""
+        if safer not in ("player", "partner", "none"):
+            return None
+        started = time.monotonic()
+        conn = self._conn_factory()
+        m = load_monster(conn, monster_id)
+        if not m or rank not in m["build_ranks"] \
+                or rank not in RANK_EXPANSION.get(m["game_id"], {}):
+            return None
+        hunters = [
+            dict(who="player", label="Tú", weapon_type=player_weapon,
+                 player_rank=player_rank),
+            dict(who="partner", label="Compañero", weapon_type=partner_weapon,
+                 player_rank=partner_rank),
+        ]
+        estimates = self._duo_weapon_estimates(
+            monster_id, rank, hunters, missing, first_hunt, hunted)
+        if estimates is None:
+            return None
+
+        # --- Reparto de estado: uno lo lleva, el otro va a daño.
+        status_info = dict(assigned=False, carrier=None, status=None,
+                           status_es=None, stars=0, estimated_loss_pct=None,
+                           weapon=None, reason="")
+        if m["name"] in PHASE_MONSTERS:
+            status_info["reason"] = (
+                f"Sin estado asignado: contra {m['name_es'] or m['name']} manda "
+                "el elemento de cada fase/misión, así que los dos vais a daño "
+                "elemental y el estado no se fuerza.")
+        else:
+            candidates = []
+            for status, stars in ((s, m["weaknesses"].get(("status", s), 0))
+                                  for s in STATUS_ES):
+                if stars < 2:
+                    continue
+                for i, est in enumerate(estimates):
+                    cand = est["by_status"].get(status)
+                    if not cand:
+                        continue
+                    # A igualdad casi, que lo lleve el compañero: tu build
+                    # elemental suele ser la que más pierde al cambiar.
+                    tie = 0 if i == 1 else 1.5
+                    candidates.append(dict(
+                        status=status, stars=stars, carrier=i,
+                        loss=cand["loss_pct"], weapon=cand["weapon"],
+                        score=cand["loss_pct"] + DUO_STATUS_VALUE[status] + tie))
+            viable = [c for c in candidates
+                      if c["loss"] <= DUO_STATUS_MAX_LOSS.get(c["stars"], 0)]
+            if viable:
+                chosen = min(viable, key=lambda c: c["score"])
+                carrier = hunters[chosen["carrier"]]
+                other = hunters[1 - chosen["carrier"]]
+                status_info = dict(
+                    assigned=True, carrier=carrier["who"],
+                    status=chosen["status"], status_es=STATUS_ES[chosen["status"]],
+                    stars=chosen["stars"],
+                    estimated_loss_pct=chosen["loss"], weapon=chosen["weapon"],
+                    reason=(
+                        f"{carrier['label']} lleva {STATUS_ES[chosen['status']]} "
+                        f"({'★' * chosen['stars']} de debilidad): su mejor arma de "
+                        f"estado ({chosen['weapon']}) pierde un "
+                        f"{chosen['loss']:.0f}% de daño estimado de arma frente a "
+                        f"su mejor opción, menos de lo que perdería "
+                        f"{'tú' if other['who'] == 'player' else 'el compañero'}. "
+                        f"{'Tú vas' if other['who'] == 'player' else 'El compañero va'} "
+                        "a daño sin estado, que duplicarlo no compensa."))
+            elif candidates:
+                closest = min(candidates, key=lambda c: c["loss"])
+                status_info["reason"] = (
+                    f"Sin estado asignado: la opción menos mala "
+                    f"({STATUS_ES[closest['status']]} con "
+                    f"{'tú' if closest['carrier'] == 0 else 'el compañero'}, "
+                    f"{closest['weapon']}) perdería un {closest['loss']:.0f}% de "
+                    "daño estimado de arma y no compensa; los dos vais a daño. "
+                    "Si ya tenéis un arma de estado forjada, llevadla igualmente "
+                    "uno de los dos.")
+            else:
+                status_info["reason"] = (
+                    "Sin estado asignado: este monstruo no es débil a ningún "
+                    "estado (★★ o más), así que los dos vais a daño.")
+
+        # --- Papeles: seguro, rompe-partes y estado por cazador.
+        safe_idx = {"player": 0, "partner": 1}.get(safer)
+        breaker_idx = 1 - safe_idx if safe_idx is not None else 1
+        for i, h in enumerate(hunters):
+            h["role"] = dict(
+                status=status_info["status"]
+                if status_info["assigned"] and status_info["carrier"] == h["who"]
+                else None,
+                avoid_status=bool(status_info["assigned"]
+                                  and status_info["carrier"] != h["who"]),
+                safe=i == safe_idx,
+                partbreaker=i == breaker_idx)
+        builds = []
+        for i, h in enumerate(hunters):
+            if i == 0:
+                b = self.build(monster_id, rank, h["weapon_type"], h["player_rank"],
+                               missing, owned_decos, first_hunt, hunted,
+                               owned_talismans=owned_talismans,
+                               talismans_only=talismans_only,
+                               duo_role=h["role"])
+            else:
+                # Compañero sin inventario propio en el MVP: adornos ideales
+                # del rango con el supuesto realista, sin talismanes tuyos.
+                b = self.build(monster_id, rank, h["weapon_type"], h["player_rank"],
+                               missing, None, first_hunt, hunted,
+                               duo_role=h["role"])
+            if not b:
+                return None
+            builds.append(copy.deepcopy(b))  # no mutar la build cacheada
+        for h, b in zip(hunters, builds):
+            h["build"] = b
+
+        # --- Mantos complementarios: temporal para el seguro (o para ti),
+        # el otro con alternativa; nunca el mismo par si hay opción.
+        if m["game_id"] == "world":
+            temporal_idx = safe_idx if safe_idx is not None else 0
+            for i, h in enumerate(hunters):
+                mantles, note = recommend_mantles(
+                    m, rank, h["player_rank"], h["weapon_type"],
+                    exclude=frozenset() if i == temporal_idx
+                    else frozenset({"temporal"}),
+                    prefer_temporal=i == temporal_idx)
+                if mantles:
+                    h["build"]["mantles"] = mantles
+                    h["build"]["mantles_note"] = note
+            names = [[x["name"] for x in h["build"].get("mantles") or []]
+                     for h in hunters]
+            if names[0] and names[0] == names[1]:
+                mantles, note = recommend_mantles(
+                    m, rank, hunters[1]["player_rank"], hunters[1]["weapon_type"],
+                    exclude=frozenset({"temporal"}), prefer_temporal=False)
+                if mantles and [x["name"] for x in mantles] != names[0]:
+                    hunters[1]["build"]["mantles"] = mantles
+                    hunters[1]["build"]["mantles_note"] = note
+
+        _duo_part_roles(m, hunters)
+
+        # --- Plan de dúo breve.
+        ctx = rank_context(m, rank)
+        plan_notes = [status_info["reason"]]
+        for h in hunters:
+            if h["parts"]:
+                main, rest = h["parts"][0], h["parts"][1:]
+                txt = (f"{h['label']}: a {main['part_es'].lower()} "
+                       f"({main['phys']:.0f}% a {DMG_ES[optimizer.damage_type(h['weapon_type'])]})")
+                if rest:
+                    txt += f" y de segunda a {rest[0]['part_es'].lower()}"
+                txt += "."
+                plan_notes.append(txt)
+        if hunters[0]["parts"] and hunters[1]["parts"] and \
+                hunters[0]["parts"][0]["part"] == hunters[1]["parts"][0]["part"]:
+            plan_notes.append(
+                "Los dos compartís parte principal porque es la única zona "
+                "buena para ambas clases: no os pongáis en el mismo lado y "
+                "ablandadla por turnos.")
+        if safe_idx is not None:
+            safe_h, dmg_h = hunters[safe_idx], hunters[1 - safe_idx]
+            role = safe_h["build"].get("duo_role") or {}
+            safe_bits = [f"Protección divina {role.get('divine_blessing', 0)}"]
+            if role.get("health_boost"):
+                safe_bits.insert(0, f"Bonus salud {role['health_boost']}")
+            if m["game_id"] == "world":
+                safe_bits.append("manto temporal")
+            plan_notes.append(
+                f"{safe_h['label']} va más seguro ({', '.join(safe_bits)}); "
+                f"{'tú vas' if dmg_h['who'] == 'player' else 'el compañero va'} "
+                "a daño y rompe-partes "
+                f"(Bonus rompe-partes {dmg_h['build'].get('duo_role', {}).get('partbreaker_level', 0)}).")
+        if status_info["assigned"]:
+            plan_notes.append({
+                "sleep": "Cuando se duerma: bombas junto a la cabeza y lo "
+                         "despierta el golpe más fuerte, no un golpe flojo.",
+                "paralysis": "Cuando quede paralizado: cada uno a su parte "
+                             "asignada, sin cambiar de objetivo.",
+                "blast": "El de nitro no suelta el ritmo: las explosiones "
+                         "llegan pegando seguido, y el otro no duplica estado.",
+                "poison": "El veneno se renueva cuando se le pase, no antes: "
+                          "mientras tanto, daño a vuestras partes.",
+            }[status_info["status"]])
+        if m["game_id"] == "world":
+            plan_notes.append(
+                "Ablandad con la garra la parte del compañero, no solo la "
+                "vuestra: en dúo eso rinde más que otro golpe flojo.")
+        plan_notes.append(
+            "Mejora de balance 1 en las dos builds: vuestros golpes no os "
+            "interrumpís entre vosotros.")
+        assumptions = [
+            "Compañero sin inventario: su build usa adornos ideales del rango "
+            "(supuesto realista) y el mismo progreso desbloqueado que tú; si "
+            "su caja de adornos es peor, su build real rendirá algo menos.",
+        ]
+        if ctx["master_gear_only"]:
+            assumptions.append(
+                f"{m['name_es'] or m['name']} solo tiene misión de Rango Alto: "
+                "las dos builds usan equipo de Rango Maestro para esa misión.")
+        return dict(
+            monster=dict(id=m["id"], name=m["name"], name_es=m["name_es"],
+                         game_id=m["game_id"]),
+            quest_rank=ctx["quest_rank"], build_rank=ctx["build_rank"],
+            master_gear_only=ctx["master_gear_only"], safer=safer,
+            status=status_info,
+            player=dict(who="player", label="Tú",
+                        weapon_type=hunters[0]["weapon_type"],
+                        player_rank=hunters[0]["player_rank"],
+                        role=hunters[0]["role"], parts=hunters[0]["parts"],
+                        build=hunters[0]["build"]),
+            partner=dict(who="partner", label="Compañero",
+                         weapon_type=hunters[1]["weapon_type"],
+                         player_rank=hunters[1]["player_rank"],
+                         role=hunters[1]["role"], parts=hunters[1]["parts"],
+                         build=hunters[1]["build"]),
+            plan=dict(notes=plan_notes),
+            assumptions=assumptions,
+            elapsed_ms=round((time.monotonic() - started) * 1000))

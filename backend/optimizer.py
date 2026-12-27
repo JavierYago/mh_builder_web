@@ -774,13 +774,19 @@ def _gate_weights(weights: dict, weapon: dict) -> dict:
 def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str, excludes: list[str],
              target: dict | None = None, adjust=None, owned_decos: dict | None = None,
              element: str | None = None, weapon_id: int | None = None,
-             owned_talismans: list | None = None, talismans_only: bool = False):
+             owned_talismans: list | None = None, talismans_only: bool = False,
+             exclude_elements: set[str] | None = None, element_required: bool = False):
     """target: monstruo objetivo (ver weapon_power). adjust(weights, weapon) -> weights: ajuste de pesos.
     owned_decos: {id_de_adorno: cantidad} del jugador. Si se pasa, SOLO se usan esos adornos
     y nunca más copias de las que tiene (antes se asumía inventario infinito de combinados
     de nivel 4, la recomendación típica imposible de montar).
     element: fuerza el elemento del arma (fases de Kulve Taroth: rayo con el manto
-    dorado, hielo sin él); si no hay arma de ese elemento, se ignora el filtro.
+    dorado, hielo sin él); si no hay arma de ese elemento, se ignora el filtro
+    salvo element_required (modo dúo: el portador de estado debe llevarlo de
+    verdad o no hay build con ese papel). exclude_elements: elementos/estados
+    prohibidos para esta build (en dúo, el que no lleva estado no duplica el
+    estado del compañero; un estado oculto no cuenta, no se aplica sin
+    Liberación de elemento).
     weapon_id: arma fijada por el jugador (pinchó una alternativa en «Por qué
     esta arma» o la buscó por nombre): la build se recalcula entera alrededor
     de esa arma. La elección explícita manda sobre la disponibilidad: aunque
@@ -806,11 +812,17 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
                    and (w["extra"].get("category") not in RANDOM_CATEGORIES
                         or w["name"].startswith(("Kjárr", "Kjarr")))
                    and (w["attack_raw"] or 0) > 0]
+        if exclude_elements:
+            weapons = [w for w in weapons
+                       if (w["element"] or "").lower() not in exclude_elements
+                       or not w["element_value"] or w["element_hidden"]]
         if element:
             elemental = [w for w in weapons if (w["element"] or "").lower() == element
                          and w["element_value"] and not w["element_hidden"]]
             if elemental:
                 weapons = elemental
+            elif element_required:
+                return None
     if not weapons:
         return None
     ranked = sorted(((weapon_power(w, target), w) for w in weapons), key=lambda x: -x[0][0])

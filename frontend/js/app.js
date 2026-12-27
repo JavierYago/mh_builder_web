@@ -1,5 +1,5 @@
-import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=13";
-import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=13";
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=14";
+import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=14";
 
 // ------------------------------------------------------------------ utilidades
 const $app = document.getElementById("app");
@@ -577,7 +577,7 @@ function jewelsLine(decos) {
   return used.length ? `<div class="row">${used.map((d) => `<span class="jewel"><i class="slot filled lv${d.size}" data-lv="${d.size}" style="--jewel:${jewelColor(d.color)}"></i>${esc(d.label || d.name_es || d.name)}</span>`).join("")}</div>` : "";
 }
 
-function buildHtml(b) {
+function buildHtml(b, opts = {}) {
   const w = b.weapon;
   const wDecos = (b.decorations || []).filter((d) => d.owner === "weapon");
   const aff = w.affinity ? `<span class="stat ${w.affinity > 0 ? "pos" : "neg"}">Afinidad <b>${w.affinity > 0 ? "+" : ""}${w.affinity}%</b></span>` : "";
@@ -646,7 +646,7 @@ function buildHtml(b) {
   // busca por monstruo del que procede («Odogaron», «Ébano»), por elemento
   // o por nombre, con filtros rápidos. La lista (ordenada por daño estimado
   // contra este monstruo) la rellena viewMonster desde /api/hunt/.../weapons.
-  const weaponSearch = b.weapon_comparison ? `<div class="weapon-search">
+  const weaponSearch = b.weapon_comparison && !opts.duo ? `<div class="weapon-search">
       <p class="phase-note">¿Quieres ir con otra arma? Búscala por el monstruo del que
       procede (p. ej. «Odogaron» o «Ébano»), por elemento o por nombre, y fíjala:
       la build se recalcula entera alrededor de ella.</p>
@@ -693,19 +693,19 @@ function buildHtml(b) {
     <p class="summary-hint">El porqué y el detalle, en las secciones de abajo.</p></div>`;
   const section = (title, body, open = false) => body
     ? `<details class="hn tex-parchment fold" ${open ? "open" : ""}><summary><h4>${esc(title)}</h4></summary>${body}</details>` : "";
-  return `<div class="build">
+  return `<div class="build ${opts.duo ? "duo-build" : ""}">
     <div class="loadout tex-leather frame-bronze"><h3>EQUIPAMIENTO</h3>${weapon}${pieces}${charm}</div>
     <div class="hunter-notes">
       ${summary}
       ${requiredHtml(b)}
       ${section(b.phase_title || "Fases", phases, true)}
-      ${section("Por qué esta arma", wcomp, true)}
+      ${opts.duo ? "" : section("Por qué esta arma", wcomp, true)}
       ${section("Buscar otra arma", weaponSearch, true)}
       ${section("Mantos", mantles)}
       ${section("Cómo conseguir estas joyas", farming)}
       ${section("Notas del cazador", `<ul class="why">${b.explanation.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`)}
       ${section(`Habilidades (${b.skills.filter((s) => s.level > 0).length})`, skills + bonuses)}
-      ${section("Otras armas a considerar", alts)}
+      ${opts.duo ? "" : section("Otras armas a considerar", alts)}
     </div>
   </div>`;
 }
@@ -876,7 +876,7 @@ async function viewHunt(gameId) {
       <a class="monster-card tex-leather frame-bronze" href="#/caceria/${esc(gameId)}/${m.id}">
         <div class="medallion">${monsterIcon(m)}</div>
         <div class="mname">${nm(m)}</div>
-        <div class="ranks">${["low", "high", "master"].map((r) => (m.ranks.includes(r) ? `<span class="rank-pill ${r}">${RANK_SHORT[r]}</span>` : "")).join("")}</div>
+        <div class="ranks">${["low", "high", "master"].map((r) => ((m.quest_ranks || m.ranks).includes(r) ? `<span class="rank-pill ${r}">${RANK_SHORT[r]}</span>` : "")).join("")}</div>
         <div class="weaks">${weakChips(m.weaknesses) || '<span class="weak-chip none">Sin debilidad clara</span>'}</div>
       </a>`).join("")}</div>` : `<div class="empty-state tex-parchment"><h3>Sin resultados</h3></div>`;
   });
@@ -898,28 +898,52 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
   setNav("caceria"); setGameTheme(gameId);
   const [m, gs] = await Promise.all([api(`/api/monsters/${monsterId}`), games()]);
   const g = gs.find((x) => x.id === m.game_id);
-  // Por defecto, el rango más alto que el jugador ya usa: si tiene RM guardado
-  // y el monstruo tiene misión de Rango Maestro (Kulve: «Eterna codicia»), esa;
-  // no limitarlo al cerco de Rango Alto.
+  // Misión y equipo van por separado: quest_ranks son las misiones reales
+  // (Bégimo solo RA, Kulve RA+RM) y build_ranks añade «master» como
+  // solo-equipo cuando no hay misión RM pero sí RA en un juego con expansión
+  // RM. Por defecto, el rango más alto que el jugador ya usa: si tiene RM
+  // guardado, la pestaña RM (misión real en Kulve, «Equipo RM» en Bégimo);
+  // si no, Rango Alto.
+  const questRanks = m.quest_ranks || m.ranks;
+  const buildRanks = m.build_ranks || questRanks;
+  const masterGearOnly = m.master_gear_only ?? (buildRanks.includes("master") && !questRanks.includes("master"));
   const savedMR = QUEST_EXP[m.game_id]?.master ? store.get(`rank:${QUEST_EXP[m.game_id].master}`, null) : null;
-  rank = m.ranks.includes(rank) ? rank
-    : (savedMR && m.ranks.includes("master")) ? "master"
-    : m.ranks.includes("high") ? "high" : m.ranks[0];
+  rank = buildRanks.includes(rank) ? rank
+    : (savedMR && buildRanks.includes("master")) ? "master"
+    : questRanks.includes("high") ? "high" : questRanks[0];
+  const gearOnlyTab = rank === "master" && masterGearOnly;
   const base = `#/caceria/${m.game_id}/${m.id}`;
   const stars = (n) => `<span class="stars">${"★".repeat(n)}<i>${"★".repeat(Math.max(0, 3 - n))}</i></span>`;
   const rankKey = `rank:${QUEST_EXP[m.game_id]?.[rank] || m.game_id}`;
   const rankLbl = rank === "master" ? "MR" : "HR";
   const rankName = rank === "master" ? "Rango Maestro" : "Rango de Cazador";
   const myRank = store.get(rankKey, null);
+  // Modo dúo: se recuerda en el perfil (modo, arma y rango del compañero y
+  // quién va más seguro), como el resto de preferencias de cacería.
+  const duoMode = store.get("duo:mode", false) === true;
+  const partnerWeapon = g.weapon_types.some((t) => t.id === store.get("duo:partnerWeapon", null))
+    ? store.get("duo:partnerWeapon", null)
+    : (g.weapon_types.find((t) => t.id === "insect-glaive") || g.weapon_types[0])?.id;
+  const partnerRankKey = `duo:partnerRank:${QUEST_EXP[m.game_id]?.[rank] || m.game_id}`;
+  const partnerRankStored = store.get(partnerRankKey, null);
+  const partnerRank = partnerRankStored === 0 ? null
+    : (partnerRankStored ?? myRank);
+  const duoSafer = ["player", "partner", "none"].includes(store.get("duo:safer", null))
+    ? store.get("duo:safer", null) : "partner";
   $app.innerHTML = `<div class="page fade-in">
     ${crumbs([["Cacería", "#/caceria"], [g.name, `#/caceria/${m.game_id}`], [m.name_es || m.name]])}
     <header class="plaque tex-leather frame-bronze">
       <div class="medallion lg">${monsterIcon(m)}</div>
       <div><div class="eyebrow">Presa · ${esc(g.name)}</div><h1>${nm(m)}</h1>
         <p>${m.threats_es.length ? `Ataques: ${m.threats_es.map(esc).join(" · ")}` : ""}${m.threats_source === "estimado" ? " (estimado)" : ""}</p></div>
-      <div class="rank-tabs">${["low", "high", "master"].filter((r) => m.ranks.includes(r)).map((r) =>
-        `<a class="rank-tab ${r === rank ? "active" : ""}" href="${base}/${r}${weapon ? `/${weapon}` : ""}">${RANK_LABEL[r]}<small>MISIÓN</small></a>`).join("")}</div>
+      <div class="rank-tabs">${["low", "high", "master"].filter((r) => buildRanks.includes(r)).map((r) => {
+        const gearOnly = r === "master" && masterGearOnly;
+        return `<a class="rank-tab ${r === rank ? "active" : ""}" href="${base}/${r}${weapon ? `/${weapon}` : ""}">${gearOnly ? "Equipo RM" : RANK_LABEL[r]}<small>${gearOnly ? "MISIÓN RA" : "MISIÓN"}</small></a>`;
+      }).join("")}</div>
     </header>
+    ${masterGearOnly ? `<div class="notice mine">★ ${nm(m)} solo tiene misión de Rango Alto, no de Rango Maestro. ${gearOnlyTab
+      ? "Si quieres una build con equipo de Rango Maestro, es esta:"
+      : "Si quieres una build con equipo de Rango Maestro, está en la pestaña «Equipo RM»."}</div>` : ""}
     <div class="hunt-controls">
       ${m.forms.length ? `<div class="forms"><span class="ctl-label">Forma</span><div class="tabs">${m.forms.map((f) =>
         `<a class="tab ${f.id === m.id ? "active" : ""}" href="#/caceria/${m.game_id}/${f.id}/${rank}${weapon ? `/${weapon}` : ""}">${esc(f.label)}</a>`).join("")}</div></div>` : ""}
@@ -937,6 +961,29 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
             : "Sin equipo de este monstruo · pulsa para marcarlo cazado"}</small>
           ${isHunted(m.game_id, m.id) ? '<span class="hunt-stamp-mark" aria-hidden="true">CAZADO</span>' : ""}
         </span></label>
+      <div class="duo-controls">
+        <span class="ctl-label">Modo</span>
+        <div class="tabs duo-mode-tabs" role="group" aria-label="Modo solo o dúo">
+          <button type="button" class="tab ${duoMode ? "" : "active"}" data-duo-mode="solo">Solo</button>
+          <button type="button" class="tab ${duoMode ? "active" : ""}" data-duo-mode="duo">Dúo</button>
+        </div>
+        ${duoMode ? `<div class="duo-partner">
+          <label>Arma del compañero
+            <select id="duo-partner-weapon" class="duo-select">
+              ${g.weapon_types.map((t) => `<option value="${esc(t.id)}" ${t.id === partnerWeapon ? "selected" : ""}>${esc(t.name)}</option>`).join("")}
+            </select></label>
+          <label>Su ${rankName}
+            <span class="duo-rank-box"><span>${esc(rankLbl)}</span><input id="duo-partner-rank" type="number" min="1" max="999" inputmode="numeric" placeholder="—" value="${partnerRank ?? ""}"></span>
+            <small>Vacío = mejor equipo del rango</small></label>
+          <label>Quién va más seguro
+            <select id="duo-safer" class="duo-select">
+              <option value="partner" ${duoSafer === "partner" ? "selected" : ""}>Compañero</option>
+              <option value="player" ${duoSafer === "player" ? "selected" : ""}>Tú</option>
+              <option value="none" ${duoSafer === "none" ? "selected" : ""}>Ninguno, los dos a daño</option>
+            </select></label>
+        </div>
+        <small class="duo-note">Compañero sin inventario: su build usa adornos ideales del rango y tu mismo progreso desbloqueado.</small>` : ""}
+      </div>
     </div>
     ${m.notes?.length ? `<div class="notice mine variant-note">★ ${m.notes.map(esc).join(" ")}</div>` : ""}
     <div class="dossier">
@@ -948,13 +995,17 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
       <div class="hn tex-parchment"><h4>Zonas de golpe <span>% de daño recibido</span></h4>${hitzoneTable(m)}</div>
     </div>
     <h2 class="section-title">Elige tu arma</h2>
-    <p class="section-sub">Build para cazar a ${nm(m)} en ${RANK_LABEL[rank]}, con el mejor equipo disponible en ese rango.</p>
+    <p class="section-sub">${duoMode
+      ? `Builds de dúo contra ${nm(m)}: papeles repartidos (estado, partes, seguridad y mantos), no dos builds de solitario pegadas. Elige tu arma.`
+      : gearOnlyTab
+      ? `Build para cazar a ${nm(m)} en su misión de Rango Alto, con tu mejor equipo de Rango Maestro.`
+      : `Build para cazar a ${nm(m)} en ${RANK_LABEL[rank]}, con el mejor equipo disponible en ese rango.`}</p>
     <div class="class-grid">${g.weapon_types.map((t) => `<a class="class-card tex-leather frame-bronze ${t.id === weapon ? "selected" : ""}" href="${base}/${rank}/${t.id}">
       <div class="icon-frame">${img(classIcon(t.id), "class-icon")}</div><div class="name">${esc(t.name)}</div></a>`).join("")}</div>
     <div id="missing-slot">${weapon ? missingPanel(m.game_id) : ""}</div>
     ${weapon ? inventoryPanel(m.game_id) : ""}
     ${weapon ? talismanPanel(m.game_id) : ""}
-    ${weapon ? '<div id="my-equipment"></div>' : ""}
+    ${weapon && !duoMode ? '<div id="my-equipment"></div>' : ""}
     <div id="hunt-build">${weapon ? loader() : ""}</div>
   </div>`;
   document.getElementById("myrank").addEventListener("change", (e) => {
@@ -969,6 +1020,29 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     // vuelve a primera cacería. «Mi progreso» lee la misma lista guardada.
     setHuntedMonster(m, e.target.checked);
     viewMonster(gameId, monsterId, rank, weapon);
+  });
+  document.querySelectorAll("[data-duo-mode]").forEach((b) =>
+    b.addEventListener("click", () => {
+      store.set("duo:mode", b.dataset.duoMode === "duo");
+      viewMonster(gameId, monsterId, rank, weapon);
+    }));
+  document.getElementById("duo-partner-weapon")?.addEventListener("change", (e) => {
+    store.set("duo:partnerWeapon", e.target.value);
+    if (weapon) loadBuild();
+  });
+  document.getElementById("duo-safer")?.addEventListener("change", (e) => {
+    store.set("duo:safer", e.target.value);
+    if (weapon) loadBuild();
+  });
+  const partnerRankInput = document.getElementById("duo-partner-rank");
+  partnerRankInput?.addEventListener("change", (e) => {
+    const v = parseInt(e.target.value, 10);
+    // 0 = vacío a propósito (mejor equipo), distinto de no haberlo tocado.
+    store.set(partnerRankKey, Number.isFinite(v) && v > 0 ? v : 0);
+    if (weapon) loadBuild();
+  });
+  partnerRankInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") e.target.dispatchEvent(new Event("change"));
   });
   if (!weapon) return;
   // Arma fijada al pinchar una alternativa de «Por qué esta arma» o una del
@@ -1272,24 +1346,86 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     });
     renderPicker();
   };
+  const loadDuo = async () => {
+    const qs = new URLSearchParams([missingParam(m.game_id), huntedParam(m.game_id),
+      ownedDecosParam(m.game_id), talismansParam(m.game_id)].filter(Boolean).join("&"));
+    const pWeapon = document.getElementById("duo-partner-weapon")?.value || partnerWeapon;
+    const pRankRaw = document.getElementById("duo-partner-rank")?.value;
+    const pRank = pRankRaw === "" || pRankRaw == null ? null
+      : (parseInt(pRankRaw, 10) || null);
+    const safer = document.getElementById("duo-safer")?.value || duoSafer;
+    const resp = await fetch(`/api/hunt/${m.id}/duo`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rank, weapon, partner_weapon: pWeapon, hr: myRank, partner_hr: pRank,
+        safer, first: isFirstHunt(m) ? 1 : 0,
+        missing: qs.get("missing") || "", hunted: qs.get("hunted") || "",
+        owned_decos: qs.get("owned_decos") || "",
+        owned_talismans: qs.get("owned_talismans") || "",
+        talismans_only: qs.get("talismans_only") === "1",
+      }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.detail || `Error ${resp.status}`);
+    const hunterCard = (h) => {
+      const wt = g.weapon_types.find((t) => t.id === h.weapon_type);
+      const role = h.build.duo_role || {};
+      const tags = [
+        role.status ? `Estado: ${esc((ELEMENTS[role.status] || [role.status])[0])}` : "",
+        role.safe ? "Más seguro" : "",
+        role.partbreaker ? "Rompe-partes" : "",
+        h.parts?.[0] ? `Parte: ${esc(h.parts[0].part_es)}` : "",
+      ].filter(Boolean);
+      return `<section class="tier duo-hunter">
+        <div class="tier-head tex-leather frame-bronze">
+          <div class="tier-rank"><small>${esc(h.label.toUpperCase())}</small><b>${esc(RANK_SHORT[rank])}</b></div>
+          <div><h2>${esc(wt?.name || h.weapon_type)}</h2>
+            <p>${h.player_rank ? `${rankLbl} ${esc(h.player_rank)}` : "Mejor equipo del rango"}${h.who === "partner" ? " · adornos ideales del rango" : ""}</p>
+            ${tags.length ? `<div class="monsters">${tags.map((t) => `<span class="chip">${t}</span>`).join("")}</div>` : ""}
+          </div>
+        </div>${buildHtml(h.build, { duo: true })}</section>`;
+    };
+    document.getElementById("missing-slot").innerHTML =
+      missingPanel(m.game_id, [], d.player.build.assumed_not_hunted || []);
+    document.getElementById("hunt-build").innerHTML = `<section class="tier" id="hunt-result">
+      <div class="tier-head tex-leather frame-bronze">
+        <div class="tier-rank"><small>${gearOnlyTab ? "MISIÓN RA · EQUIPO RM" : esc(RANK_LABEL[rank].toUpperCase())}</small><b>DÚO</b></div>
+        <div><h2>Dúo contra ${nm(m)}</h2>${gearOnlyTab
+          ? `<p><b>Solo tiene misión de Rango Alto.</b> Las dos builds usan equipo de Rango Maestro para esa misión.</p>` : ""}
+          <p>Papeles repartidos: estado, partes, seguridad y mantos complementarios.</p></div>
+      </div>
+      <div class="hn tex-parchment duo-plan"><h4>Plan de dúo</h4>
+        <ul class="why">${d.plan.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+        ${d.assumptions.map((a) => `<p class="phase-note">${esc(a)}</p>`).join("")}
+      </div>
+      <div class="duo-grid">${hunterCard(d.player)}${hunterCard(d.partner)}</div>
+    </section>`;
+    document.getElementById("hunt-result").scrollIntoView({ behavior: "smooth" });
+  };
   const loadBuild = async () => {
   try {
+    if (duoMode) { await loadDuo(); return; }
     const qs = [missingParam(m.game_id), huntedParam(m.game_id), ownedDecosParam(m.game_id), talismansParam(m.game_id)].filter(Boolean).join("&");
     const first = isFirstHunt(m) ? "&first=1" : "&first=0";
     const pinned = pinnedWeaponId ? `&weapon_id=${pinnedWeaponId}` : "";
     const b = await api(`/api/hunt/${m.id}?rank=${encodeURIComponent(rank)}&weapon=${encodeURIComponent(weapon)}${myRank ? `&hr=${myRank}` : ""}${qs ? `&${qs}` : ""}${first}${pinned}`);
     const t = b.tier || {};
     const tierTxt = myRank
-      ? (t.too_low ? `Tu ${rankLbl} ${myRank} no llega a ${RANK_LABEL[rank]} (mínimo ${rankLbl} ${t.min_rank_for_quest}): se muestra el equipo de esa etapa.`
+      ? (t.too_low ? (gearOnlyTab
+          ? `Tu ${rankLbl} ${myRank} no llega al equipo de Rango Maestro (mínimo ${rankLbl} ${t.min_rank_for_quest}): se muestra el equipo de esa etapa.`
+          : `Tu ${rankLbl} ${myRank} no llega a ${RANK_LABEL[rank]} (mínimo ${rankLbl} ${t.min_rank_for_quest}): se muestra el equipo de esa etapa.`)
         : `Con ${rankLbl} ${myRank}: equipo hasta rareza ${t.max_rarity} · ${t.tier_title}.`)
-      : `Mejor equipo disponible en ${RANK_LABEL[rank]} (rareza ${t.max_rarity ?? "máx."}). Indica tu ${rankLbl} para ajustarla.`;
+      : gearOnlyTab
+        ? `Mejor equipo de Rango Maestro para su misión de Rango Alto (rareza ${t.max_rarity ?? "máx."}). Indica tu ${rankLbl} para ajustarla.`
+        : `Mejor equipo disponible en ${RANK_LABEL[rank]} (rareza ${t.max_rarity ?? "máx."}). Indica tu ${rankLbl} para ajustarla.`;
     const wt = g.weapon_types.find((t) => t.id === weapon);
     document.getElementById("missing-slot").innerHTML =
       missingPanel(m.game_id, b.blocked_by_missing || [], b.assumed_not_hunted || []);
     document.getElementById("hunt-build").innerHTML = `<section class="tier" id="hunt-result">
       <div class="tier-head tex-leather frame-bronze">
-        <div class="tier-rank"><small>${esc(RANK_LABEL[rank].toUpperCase())}</small><b>${esc(RANK_SHORT[rank])}</b></div>
-        <div><h2>${esc(wt?.name || weapon)} contra ${nm(m)}</h2><p>${esc(tierTxt)}</p></div>
+        <div class="tier-rank"><small>${gearOnlyTab ? "MISIÓN RA · EQUIPO RM" : esc(RANK_LABEL[rank].toUpperCase())}</small><b>${esc(RANK_SHORT[rank])}</b></div>
+        <div><h2>${esc(wt?.name || weapon)} contra ${nm(m)}</h2>${gearOnlyTab
+          ? `<p><b>Solo tiene misión de Rango Alto.</b> Esta es la build con equipo de Rango Maestro para esa misión.</p>` : ""}<p>${esc(tierTxt)}</p></div>
       </div>${buildHtml(b)}</section>`;
     initWeaponSearch();
     document.getElementById("hunt-result").scrollIntoView({ behavior: "smooth" });
@@ -1305,7 +1441,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     document.getElementById("hunt-build").innerHTML = loader();
     loadBuild();
   });
-  initEquipment();
+  if (!duoMode) initEquipment();
   loadBuild();
 }
 

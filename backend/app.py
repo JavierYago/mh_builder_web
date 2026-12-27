@@ -450,8 +450,14 @@ RANKS = ("low", "high", "master")
 
 
 def _monster_row(m: dict, weak: dict) -> dict:
+    # Misión y equipo por separado: `ranks`/`quest_ranks` son las misiones
+    # reales (pastillas RB/RA/RM de la lista; Bégimo solo RA, Kulve RA+RM) y
+    # `build_ranks` añade «master» como solo-equipo cuando el monstruo tiene
+    # misión RA pero ninguna RM en un juego con expansión RM.
     return dict(id=m["id"], game_id=m["game_id"], name=m["name"], name_es=m["name_es"], species=m["species"],
-                ranks=hunt.monster_ranks(m), threats=threats_for(m["name"], json.loads(m["threats"])), threats_source=m["threats_source"],
+                ranks=hunt.quest_ranks(m), quest_ranks=hunt.quest_ranks(m),
+                build_ranks=hunt.build_ranks(m), master_gear_only=hunt.master_gear_only(m),
+                threats=threats_for(m["name"], json.loads(m["threats"])), threats_source=m["threats_source"],
                 icon=config.image_url(m.get("icon_local"), m.get("icon_url")),
                 weaknesses=weak.get(m["id"], {}), variant_of=m.get("variant_of"), variant_label=m.get("variant_label"),
                 notes=json.loads(m.get("notes") or "[]"))
@@ -610,6 +616,59 @@ async def hunt_compare(request: Request, monster_id: int = Path(..., ge=1, le=10
         talismans_only=bool(body.get("talismans_only")))
     if out is None:
         raise HTTPException(404, "No se pudo comparar: revisa el arma elegida")
+    return out
+
+
+@app.post("/api/hunt/{monster_id}/duo")
+async def hunt_duo(request: Request, monster_id: int = Path(..., ge=1, le=100000)):
+    """Modo dúo: dos builds con papeles repartidos contra el mismo monstruo.
+
+    Cuerpo JSON: {rank, weapon, partner_weapon, hr, partner_hr, safer,
+    missing, hunted, first, owned_decos, owned_talismans, talismans_only}.
+    Tu build respeta tu progreso/inventario; la del compañero, su rango y
+    adornos ideales del rango (sin inventario propio en el MVP)."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Cuerpo JSON no válido")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Cuerpo JSON no válido")
+    rank = body.get("rank")
+    weapon = body.get("weapon")
+    partner_weapon = body.get("partner_weapon")
+    safer = body.get("safer") or "partner"
+    if rank not in RANKS or not isinstance(weapon, str) or len(weapon) > 40 \
+            or not isinstance(partner_weapon, str) or len(partner_weapon) > 40 \
+            or safer not in ("player", "partner", "none"):
+        raise HTTPException(400, "Rango, armas o papel seguro no válidos")
+    for wt in (weapon, partner_weapon):
+        if not rows("SELECT 1 FROM weapon_types WHERE id=?", wt):
+            raise HTTPException(404, "Tipo de arma desconocido")
+    hr = body.get("hr")
+    partner_hr = body.get("partner_hr")
+    for value in (hr, partner_hr):
+        if value is not None and not (isinstance(value, int)
+                                      and not isinstance(value, bool)
+                                      and 1 <= value <= 999):
+            raise HTTPException(400, "Rango del jugador no válido")
+    for field, cap in (("missing", 600), ("hunted", 600),
+                       ("owned_decos", 12000), ("owned_talismans", 6000)):
+        if len(str(body.get(field) or "")) > cap:
+            raise HTTPException(400, "Parámetros demasiado largos")
+    game_row = rows("SELECT game_id FROM monsters WHERE id=?", monster_id)
+    if not game_row:
+        raise HTTPException(404, "Monstruo desconocido")
+    talismans = _owned_talismans(body.get("owned_talismans"),
+                                 game_row[0]["game_id"])
+    out = _hunt.duo(
+        monster_id, rank, weapon, partner_weapon, hr, partner_hr,
+        _missing(str(body.get("missing") or "")),
+        _owned_decos(str(body.get("owned_decos") or "")),
+        bool(body.get("first", 1)), _missing(str(body.get("hunted") or "")),
+        owned_talismans=talismans,
+        talismans_only=bool(body.get("talismans_only")), safer=safer)
+    if out is None:
+        raise HTTPException(404, "No hay builds de dúo para ese monstruo, rango y armas")
     return out
 
 

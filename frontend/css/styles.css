@@ -833,3 +833,32 @@ details.fold[open] > summary h4::after { content: "▾"; }
   .pf-game-ranks { gap: 16px; }
   .profile-stamp { top: 12px; right: 10px; }
 }
+
+/* Modo dúo: selector Solo/Dúo, controles del compañero, plan y las dos
+   builds lado a lado (apiladas en pantallas estrechas). */
+.duo-controls { display: flex; flex-direction: column; gap: 8px; }
+.duo-mode-tabs .tab { cursor: pointer; border: 0; font-family: var(--font-data); }
+.duo-partner { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-end; }
+.duo-partner label {
+  display: flex; flex-direction: column; gap: 5px;
+  font: 700 11px var(--font-data); letter-spacing: .18em;
+  text-transform: uppercase; color: var(--muted);
+}
+.duo-partner small, .duo-note { color: var(--dim); font-size: 12px; letter-spacing: 0; text-transform: none; }
+.duo-select {
+  padding: 9px 10px; border: 1px solid var(--bronze-dark); background: #000000a6;
+  color: var(--text); font: 600 15px var(--font-data); max-width: 240px;
+}
+.duo-rank-box { display: flex; align-items: center; background: #000000a6; border: 1px solid var(--bronze-dark); }
+.duo-rank-box span { padding: 0 8px; font: 900 15px var(--font-title); color: var(--bronze); }
+.duo-rank-box input {
+  width: 84px; padding: 8px 6px; border: 0; background: transparent;
+  color: var(--text); font: 700 19px var(--font-data);
+}
+.duo-rank-box input:focus, .duo-select:focus { outline: 2px solid var(--bronze-light); outline-offset: 1px; }
+.duo-plan { margin-bottom: 18px; }
+.duo-plan .why { margin: 6px 0; }
+.duo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+.duo-hunter { margin-bottom: 0; min-width: 0; }
+.build.duo-build { grid-template-columns: 1fr; }
+@media (max-width: 1150px) { .duo-grid { grid-template-columns: 1fr; } }
