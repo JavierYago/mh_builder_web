@@ -76,6 +76,21 @@ try:
 except ValueError:
     BUILD_BUDGET_SECONDS = 0.0
 
+# Presupuesto TOTAL del modo dúo (las dos builds juntas), no por build.
+# Con 40 s por build, un dúo en Render free sumaba 54 s medidos en
+# producción (Barioth Cynodon RM 56, progreso amplio) y el gateway devolvió
+# 502 a Javier aunque cada build respetaba su deadline. 25 s en total deja
+# margen de sobra al gateway y el reparto es dinámico: la primera build
+# tiene como mucho la mitad y la segunda usa todo lo que sobre (si la
+# primera entra de caché, la segunda dispone de casi todo el presupuesto).
+# Sin variable explícita se deriva del presupuesto solo: min(25, solo).
+try:
+    DUO_BUDGET_SECONDS = float(os.getenv("MH_DUO_BUDGET_SECONDS", "0") or 0)
+except ValueError:
+    DUO_BUDGET_SECONDS = 0.0
+if DUO_BUDGET_SECONDS <= 0 and BUILD_BUDGET_SECONDS > 0:
+    DUO_BUDGET_SECONDS = min(25.0, BUILD_BUDGET_SECONDS)
+
 
 # Límite de tasa por IP en endpoints caros (build/cacería), peticiones/minuto.
 # 0 = sin límite (solo para desarrollo local).

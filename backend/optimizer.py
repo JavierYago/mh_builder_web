@@ -775,7 +775,8 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
              target: dict | None = None, adjust=None, owned_decos: dict | None = None,
              element: str | None = None, weapon_id: int | None = None,
              owned_talismans: list | None = None, talismans_only: bool = False,
-             exclude_elements: set[str] | None = None, element_required: bool = False):
+             exclude_elements: set[str] | None = None, element_required: bool = False,
+             deadline: float | None = None):
     """target: monstruo objetivo (ver weapon_power). adjust(weights, weapon) -> weights: ajuste de pesos.
     owned_decos: {id_de_adorno: cantidad} del jugador. Si se pasa, SOLO se usan esos adornos
     y nunca más copias de las que tiene (antes se asumía inventario infinito de combinados
@@ -799,7 +800,10 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
     forjable de Wilds/World) y a igualdad gana el tuyo. Con talismans_only
     el pool es SOLO los tuyos: ningún sintético ni amuleto de BD, y si no
     hay ninguno la build va sin talismán. Sin inventario ni interruptor,
-    el comportamiento es exactamente el de siempre."""
+    el comportamiento es exactamente el de siempre.
+    deadline: instante absoluto (time.monotonic) hasta el que buscar; lo usa
+    el modo dúo para repartir UN presupuesto total entre las dos builds.
+    Sin deadline se aplica MH_BUILD_BUDGET_SECONDS como siempre (solo)."""
     tier = dict(tier, blocked=data.blocked(tier))
     if weapon_id is not None:
         weapons = [w for w in data.weapons if w["weapon_type_id"] == weapon_type
@@ -904,7 +908,8 @@ def optimize(data: GameData, tier: dict, expansions: set[str], weapon_type: str,
             "«Usar solo mis talismanes» está activo pero no has indicado "
             "ninguno: la build va sin talismán/cigua.")
     best = None
-    deadline = time.monotonic() + config.BUILD_BUDGET_SECONDS if config.BUILD_BUDGET_SECONDS else None
+    if deadline is None and config.BUILD_BUDGET_SECONDS:
+        deadline = time.monotonic() + config.BUILD_BUDGET_SECONDS
     for power, share, color, w in picks:
         if best is not None and deadline and time.monotonic() > deadline:
             break  # presupuesto agotado: se devuelve la mejor hasta ahora
@@ -1294,7 +1299,14 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
                         break
                     options.append(opts)
                 else:
-                    for combo in product(*options):
+                    for n_combo, combo in enumerate(product(*options)):
+                        # Deadline (dúo en Render): las semillas eran la fase
+                        # sin ningún corte y una sola podía comerse el
+                        # presupuesto entero; se devuelve lo enumerado.
+                        if deadline and n_combo % 512 == 511 \
+                                and time.monotonic() > deadline:
+                            states.sort(key=lambda st: -st[4])
+                            return states[:keep]
                         sk = dict(w_skills)
                         bc = {}
                         sv = w_slot_val
@@ -1351,10 +1363,19 @@ def _optimize_armor(data, weapon, weights, armor, decos, charms, owned_decos=Non
     # Semillas de UNA bonificación: el oráculo exacto encontró óptimos con
     # Toque del maestro sin segunda bonificación (Káiser 3 + piezas sueltas)
     # que el haz podaba y las semillas por parejas no generaban.
+    # Con deadline agotado se saltan las semillas que falten: el haz libre
+    # ya da una build válida y seguir sembrando era lo que empujaba el dúo
+    # de Render free por encima del timeout del gateway (502).
     for _wt, bid, need in valuable[:P["seed_valuable"]]:
+        if deadline and time.monotonic() > deadline:
+            break
         add_seed(bid, need)
     for i, (_wt1, bid1, need1) in enumerate(valuable[:P["seed_valuable"]]):
+        if deadline and time.monotonic() > deadline:
+            break
         for _wt2, bid2, need2 in valuable[i + 1:P["seed_valuable"]]:
+            if deadline and time.monotonic() > deadline:
+                break
             if need1 + need2 <= 5:
                 add_seed(bid1, need1, bid2, need2)
 

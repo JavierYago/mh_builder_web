@@ -1,9 +1,25 @@
-import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=16";
-import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=16";
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=17";
+import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=17";
 
 // ------------------------------------------------------------------ utilidades
 const $app = document.getElementById("app");
 const cache = new Map();
+
+// 502/503/504 o respuesta que no es JSON: el gateway de Render cortó
+// mientras el servidor calculaba (pasó con el dúo: dos builds seguidas).
+// Mensaje claro en vez de «Error 502» o de un fallo al parsear el HTML.
+const GATEWAY_MSG = "El servidor tardó demasiado calculando la build; inténtalo otra vez, la segunda suele entrar de caché.";
+async function readJson(r, gatewayMsg = GATEWAY_MSG) {
+  const txt = await r.text();
+  let d = null;
+  try { d = JSON.parse(txt); } catch { /* HTML del gateway */ }
+  if (!r.ok) {
+    if ([502, 503, 504].includes(r.status) || !d) throw new Error(gatewayMsg);
+    throw new Error(d.detail || `Error ${r.status}`);
+  }
+  if (!d) throw new Error(gatewayMsg);
+  return d;
+}
 
 async function api(path) {
   if (cache.has(path)) return cache.get(path);
@@ -18,12 +34,11 @@ async function api(path) {
     // 502/503: el servidor gratuito despertando o saturado calculando otra
     // build. Reintentar con espera en vez de enseñar un error seco: la
     // segunda vez la build suele estar ya en la caché del servidor.
-    if ((r.status === 502 || r.status === 503) && tries > 0) {
+    if ([502, 503, 504].includes(r.status) && tries > 0) {
       await new Promise((res) => setTimeout(res, 5000));
       return attempt(tries - 1);
     }
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Error ${r.status}`);
-    return r.json();
+    return readJson(r);
   };
   const p = attempt(2);
   cache.set(path, p);
@@ -1400,8 +1415,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
             pinned_weapon_id: pinnedWeaponId, current: equip,
           }),
         });
-        const cmp = await resp.json();
-        if (!resp.ok) throw new Error(cmp.detail || `Error ${resp.status}`);
+        const cmp = await readJson(resp);
         const gains = cmp.skill_diffs.filter((d) => d.delta > 0);
         const losses = cmp.skill_diffs.filter((d) => d.delta < 0);
         out.innerHTML = `<div class="weapon-search">
@@ -1484,8 +1498,8 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
         partner_weapon_id: partnerPinned ? partnerPinned.id : null,
       }),
     });
-    const d = await resp.json();
-    if (!resp.ok) throw new Error(d.detail || `Error ${resp.status}`);
+    const d = await readJson(resp,
+      "El servidor tardó demasiado calculando el dúo; inténtalo otra vez, la segunda suele entrar de caché. Tus controles marcados se quedan como están.");
     const hunterCard = (h) => {
       const wt = g.weapon_types.find((t) => t.id === h.weapon_type);
       const role = h.build.duo_role || {};
@@ -1558,10 +1572,17 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     initWeaponSearch();
     document.getElementById("hunt-result").scrollIntoView({ behavior: "smooth" });
   } catch (err) {
-    document.getElementById("hunt-build").innerHTML = `<div class="empty-state tex-parchment"><h3>Sin build</h3><p>${esc(err.message)}</p></div>`;
+    // Los controles (dúo, progreso del compañero, arma fijada) viven fuera
+    // de #hunt-build y no se pierden: reintentar es un clic.
+    document.getElementById("hunt-build").innerHTML = `<div class="empty-state tex-parchment"><h3>Sin build</h3><p>${esc(err.message)}</p><p><button type="button" class="mon-chip" data-retry-build>Intentarlo otra vez</button></p></div>`;
   }
   };
   document.getElementById("hunt-build").addEventListener("click", (e) => {
+    if (e.target.closest("[data-retry-build]")) {
+      document.getElementById("hunt-build").innerHTML = loader();
+      loadBuild();
+      return;
+    }
     const pick = e.target.closest("[data-weapon-pick]");
     const unpin = e.target.closest("[data-weapon-unpin]");
     if (!pick && !unpin) return;

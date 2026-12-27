@@ -1756,7 +1756,8 @@ class HuntService:
               owned_talismans: list | None = None,
               talismans_only: bool = False,
               duo_role: dict | None = None,
-              pinned_for_partner: bool = False) -> dict | None:
+              pinned_for_partner: bool = False,
+              deadline: float | None = None) -> dict | None:
         """first_hunt (por defecto True): aún no has cazado a este monstruo, así que su
         propio equipo no puede formar parte de la build para derrotarlo por primera vez.
         missing: exclusiones manuales extra (compatibilidad). hunted: especiales que el
@@ -1834,7 +1835,7 @@ class HuntService:
                                              duo_role, rank, data),
                         owned_decos=owned_decos, element=phase["element"],
                         owned_talismans=owned_talismans,
-                        talismans_only=talismans_only)
+                        talismans_only=talismans_only, deadline=deadline)
                     if not pres:
                         continue
                     pbuild = optimizer.serialize(data, pres)
@@ -1850,7 +1851,11 @@ class HuntService:
                         res, target = pres, ptarget
                 if res is None and phase_builds:
                     res = None  # sin build principal; cae al cálculo normal
-            if not phase_builds or res is None:
+            # Con arma fijada y sin fases, el cálculo normal se descartaba
+            # entero al recalcular con el arma fijada: era media build tirada
+            # (en dúo, un cuarto del presupuesto total). Solo se calcula el
+            # que se va a enseñar.
+            if (not phase_builds or res is None) and weapon_id is None:
                 res = optimizer.optimize(data, tier, exps, weapon_type, excludes, target=target,
                                          adjust=_duo_adjuster(_adjuster(m["game_id"], target, weapon_type, m["name"], plan),
                                                               duo_role, rank, data),
@@ -1863,7 +1868,8 @@ class HuntService:
                                          and m["name"] not in PHASE_MONSTERS,
                                          exclude_elements=set(optimizer.STATUS)
                                          if (duo_role or {}).get("avoid_status")
-                                         and m["name"] not in PHASE_MONSTERS else None)
+                                         and m["name"] not in PHASE_MONSTERS else None,
+                                         deadline=deadline)
             if weapon_id is not None:
                 # Arma fijada por el jugador: manda sobre la recomendada (y
                 # sobre el elemento forzado de la fase principal). El panel de
@@ -1873,7 +1879,8 @@ class HuntService:
                                                               duo_role, rank, data),
                                          owned_decos=owned_decos, weapon_id=weapon_id,
                                          owned_talismans=owned_talismans,
-                                         talismans_only=talismans_only)
+                                         talismans_only=talismans_only,
+                                         deadline=deadline)
             if not res:
                 return None
             build = optimizer.serialize(data, res)
@@ -1895,7 +1902,10 @@ class HuntService:
             build["explanation"] = explain(m, rank, build, target, weapon_type, data=data)
             build["jewel_farming"] = jewel_farming(build, m["game_id"], rank,
                                                    player_rank, owned_decos)
-            build["weapon_comparison"] = weapon_comparison(
+            # En dúo la UI oculta «Por qué esta arma» y las alternativas:
+            # no se calcula lo que no se enseña (cada segundo cuenta en
+            # Render free). El farmeo de joyas sí se muestra y se queda.
+            build["weapon_comparison"] = [] if duo_role else weapon_comparison(
                 data, build, target, tier, exps, excludes, weapon_type)
             build["pinned_weapon"] = weapon_id is not None
             build["pinned_weapon_warning"] = None
@@ -2184,14 +2194,23 @@ class HuntService:
                                   and status_info["carrier"] != h["who"]),
                 safe=i == safe_idx,
                 partbreaker=i == breaker_idx)
+        # Presupuesto TOTAL del dúo (config.DUO_BUDGET_SECONDS, 25 s en
+        # Render): antes cada build tenía 40 s y las dos seguidas sumaban
+        # 54 s medidos en producción -> 502 del gateway. La primera build
+        # tiene como mucho la mitad; la segunda usa todo lo que sobre, así
+        # que si la primera entra de caché la segunda dispone de casi todo.
+        duo_total = config.DUO_BUDGET_SECONDS
+        duo_end = started + duo_total if duo_total else None
         builds = []
         for i, h in enumerate(hunters):
+            deadline = (started + duo_total / 2) if (duo_total and i == 0) \
+                else duo_end
             if i == 0:
                 b = self.build(monster_id, rank, h["weapon_type"], h["player_rank"],
                                missing, owned_decos, first_hunt, hunted,
                                owned_talismans=owned_talismans,
                                talismans_only=talismans_only,
-                               duo_role=h["role"])
+                               duo_role=h["role"], deadline=deadline)
             else:
                 # Compañero sin inventario de adornos propio: ideales del
                 # rango con el supuesto realista, sin talismanes tuyos; pero
@@ -2199,7 +2218,8 @@ class HuntService:
                 b = self.build(monster_id, rank, h["weapon_type"], h["player_rank"],
                                missing, None, h["first_hunt"], h["hunted"],
                                weapon_id=partner_weapon_id,
-                               duo_role=h["role"], pinned_for_partner=True)
+                               duo_role=h["role"], pinned_for_partner=True,
+                               deadline=deadline)
             if not b:
                 return None
             builds.append(copy.deepcopy(b))  # no mutar la build cacheada

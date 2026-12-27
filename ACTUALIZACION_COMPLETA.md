@@ -1,5 +1,21 @@
 # Actualización completa de mh_builder_web (27/12/2026)
 
+**Arreglo del 502 del dúo (esta noche)**: al pulsar «Mismo progreso que
+yo» contra Barioth Cynodon en Render salía 502 Bad Gateway. La causa:
+cada build tenía 40 segundos de presupuesto y las dos del dúo seguidas
+sumaban 54 segundos medidos en producción, más de lo que el gateway de
+Render espera. Ahora el dúo tiene un presupuesto **total** de 25
+segundos para las dos builds juntas (`MH_DUO_BUDGET_SECONDS` en
+`render.yaml`, va dentro del ZIP: no tienes que tocar variables en
+Render a mano, basta re-descomprimir, commit y push). La primera build
+usa como mucho la mitad y la segunda todo lo que sobre; si una entra de
+caché, la otra dispone de casi todo. En local, con el presupuesto
+escalado, el caso del 502 tarda la mitad y da las mismas armas y
+puntuaciones. Y si aun así el servidor tardara demasiado, la web ya no
+enseña un 502 seco: dice que lo intentes otra vez (la segunda suele
+entrar de caché) con botón de reintento y sin perder tus controles
+marcados.
+
 Un solo ZIP con todo lo de ayer y hoy, para no liarte con el orden:
 
 - **Equipo RM**: los monstruos de World que solo tienen misión de Rango
@@ -28,6 +44,11 @@ tuyos. Render desplegará solo.
 
 ## Qué probar primero
 
+0. **El caso del 502**: Barioth Cynodon en Rango Maestro, modo Dúo,
+   espadas dobles + glaive insecto, y pulsa «Mismo progreso que yo».
+   Ya desplegado en Render debe responder sin 502 (puede tardar unos
+   25 segundos la primera vez; repetirlo entra de caché y es casi al
+   instante).
 1. **Dúo con el arma real de tu amigo**: entra en Velkhana (Rango
    Maestro), modo Dúo, espadas dobles + glaive insecto. En «Su arma
    real» busca el glaive que tiene tu amigo y fíjalo: su build se

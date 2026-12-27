@@ -17,4 +17,8 @@ services:
         value: "1"
       - key: MH_BUILD_BUDGET_SECONDS
         value: "40"
+      # Presupuesto TOTAL del dúo (las dos builds juntas): con 40 s por
+      # build, un dúo sumó 54 s en producción y el gateway dio 502.
+      - key: MH_DUO_BUDGET_SECONDS
+        value: "25"
       # PORT lo inyecta Render automáticamente; no hay que definirlo.

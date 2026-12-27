@@ -197,7 +197,7 @@ class VitrinaTest(unittest.TestCase):
             self.assertIn(needle, app_js)
         self.assertIn('"showcase:"', profiles)  # persiste en el perfil
         self.assertIn('#/vitrina', index)
-        self.assertIn('?v=16', index)
+        self.assertIn('?v=17', index)
         self.assertIn(".showcase-card", css)
         self.assertIn(".showcase-layout", css)
 
