@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 log = logging.getLogger("mh_builder")
 
-from . import auth, config, db, hunt, meta, thumbs
+from . import auth, config, db, hunt, meta, showcase, thumbs
 from .monster_threats import THREAT_ES, threats_for
 
 app = FastAPI(title="MH Builder", docs_url=None, redoc_url=None, openapi_url=None)
@@ -32,7 +32,7 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' 
 # Endpoints caros (optimizador): límite de tasa por IP. Sin cuentas ni
 # estado en servidor, esto es lo que evita que un script sature la CPU del
 # plan free y deje la web en 502 para todos. Ventana deslizante en memoria.
-_EXPENSIVE = ("/api/hunt", "/api/builds")
+_EXPENSIVE = ("/api/hunt", "/api/builds", "/api/showcase")
 _hits: dict[str, deque] = defaultdict(deque)
 _hits_lock = threading.Lock()
 _MAX_BODY = 32 * 1024        # el JSON de «Mi equipo actual» cabe de sobra
@@ -624,9 +624,11 @@ async def hunt_duo(request: Request, monster_id: int = Path(..., ge=1, le=100000
     """Modo dúo: dos builds con papeles repartidos contra el mismo monstruo.
 
     Cuerpo JSON: {rank, weapon, partner_weapon, hr, partner_hr, safer,
-    missing, hunted, first, owned_decos, owned_talismans, talismans_only}.
-    Tu build respeta tu progreso/inventario; la del compañero, su rango y
-    adornos ideales del rango (sin inventario propio en el MVP)."""
+    missing, hunted, first, owned_decos, owned_talismans, talismans_only,
+    partner_hunted, partner_weapon_id}. Tu build respeta tu
+    progreso/inventario; la del compañero, su rango, su progreso marcado
+    (partner_hunted: lista de ids, o null para heredar el tuyo), su arma
+    real fijada si se indica y adornos ideales del rango."""
     try:
         body = await request.json()
     except Exception:
@@ -658,18 +660,444 @@ async def hunt_duo(request: Request, monster_id: int = Path(..., ge=1, le=100000
     game_row = rows("SELECT game_id FROM monsters WHERE id=?", monster_id)
     if not game_row:
         raise HTTPException(404, "Monstruo desconocido")
-    talismans = _owned_talismans(body.get("owned_talismans"),
-                                 game_row[0]["game_id"])
+    game_id = game_row[0]["game_id"]
+    # Progreso del compañero: null/ausente = hereda el de Javier; lista =
+    # el suyo (puede ser vacía). Ids validados contra el juego del objetivo.
+    partner_hunted = body.get("partner_hunted")
+    if partner_hunted is not None:
+        if not isinstance(partner_hunted, list) or len(partner_hunted) > 250 \
+                or any(not isinstance(x, int) or isinstance(x, bool)
+                       or not 1 <= x <= 100000 for x in partner_hunted):
+            raise HTTPException(400, "Progreso del compañero no válido")
+        partner_hunted = frozenset(partner_hunted)
+        if partner_hunted:
+            marks = ",".join("?" * len(partner_hunted))
+            found = {r["id"] for r in rows(
+                f"SELECT id FROM monsters WHERE game_id=? AND id IN ({marks})",
+                game_id, *sorted(partner_hunted))}
+            if found != set(partner_hunted):
+                raise HTTPException(
+                    400, "Progreso del compañero con monstruos de otro juego")
+    partner_weapon_id = body.get("partner_weapon_id")
+    if partner_weapon_id is not None:
+        if not isinstance(partner_weapon_id, int) \
+                or isinstance(partner_weapon_id, bool) \
+                or not 1 <= partner_weapon_id <= 1000000:
+            raise HTTPException(400, "Arma del compañero no válida")
+        if not rows("SELECT 1 FROM weapons WHERE id=? AND game_id=? "
+                    "AND weapon_type_id=? AND attack_raw > 0",
+                    partner_weapon_id, game_id, partner_weapon):
+            raise HTTPException(
+                400, "El arma fijada no es de la clase del compañero en este juego")
+    talismans = _owned_talismans(body.get("owned_talismans"), game_id)
     out = _hunt.duo(
         monster_id, rank, weapon, partner_weapon, hr, partner_hr,
         _missing(str(body.get("missing") or "")),
         _owned_decos(str(body.get("owned_decos") or "")),
         bool(body.get("first", 1)), _missing(str(body.get("hunted") or "")),
         owned_talismans=talismans,
-        talismans_only=bool(body.get("talismans_only")), safer=safer)
+        talismans_only=bool(body.get("talismans_only")), safer=safer,
+        partner_hunted=partner_hunted,
+        partner_weapon_id=partner_weapon_id)
     if out is None:
         raise HTTPException(404, "No hay builds de dúo para ese monstruo, rango y armas")
     return out
+
+
+
+# ------------------------------------------------------------------ vitrina
+# Tarjeta de cazador para lucir el set y ver el de un amigo buscándolo por
+# nombre o por su ID público. Montar/previsualizar no necesita cuenta;
+# publicar y buscar sí (sesión Google), y solo se enseñan vitrinas que su
+# dueño ha marcado públicas. Las stats se calculan aquí desde los ids,
+# nunca se fía el servidor de números que mande el navegador.
+SHOWCASE_GAMES = ("world", "rise", "wilds")
+SHOWCASE_SLOTS = ("head", "chest", "arms", "waist", "legs")
+SHOWCASE_GAME_NAMES = {"world": "World / Iceborne", "rise": "Rise / Sunbreak",
+                       "wilds": "Wilds"}
+
+
+def _showcase_user(request: Request) -> dict:
+    user = auth.current_user(request) if auth.AUTH_ENABLED else None
+    if not user:
+        raise HTTPException(
+            401, "Inicia sesión con Google para publicar o buscar vitrinas")
+    return user
+
+
+def _valid_id(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and 1 <= value <= 1000000
+
+
+def _parse_showcase(body, require_complete: bool = False):
+    """Valida el cuerpo de vitrina y devuelve (display_name, showcase).
+
+    showcase = {game, weapon_id, pieces{slot:id|None}, ranks{mr,hr}}.
+    En vista previa se acepta incompleta; para publicar, arma + 5 piezas.
+    """
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Cuerpo JSON no válido")
+    display_name = body.get("display_name")
+    if display_name is not None and not isinstance(display_name, str):
+        raise HTTPException(422, "Nombre de cazador no válido")
+    display_name = (display_name or "").strip()[:40]
+    game = body.get("game")
+    if game not in SHOWCASE_GAMES:
+        raise HTTPException(422, "Juego no válido para la vitrina")
+    weapon_id = body.get("weapon_id")
+    if weapon_id is not None and not _valid_id(weapon_id):
+        raise HTTPException(422, "Arma no válida")
+    pieces_in = body.get("pieces") or {}
+    if not isinstance(pieces_in, dict) \
+            or any(k not in SHOWCASE_SLOTS for k in pieces_in):
+        raise HTTPException(422, "Piezas no válidas")
+    pieces = {}
+    for slot in SHOWCASE_SLOTS:
+        value = pieces_in.get(slot)
+        if value is not None and not _valid_id(value):
+            raise HTTPException(422, "Piezas no válidas")
+        pieces[slot] = value
+    ranks_in = body.get("ranks") or {}
+    if not isinstance(ranks_in, dict):
+        raise HTTPException(422, "Rangos no válidos")
+    ranks = {}
+    for kind in ("mr", "hr"):
+        value = ranks_in.get(kind)
+        if value is not None and not (isinstance(value, int)
+                                      and not isinstance(value, bool)
+                                      and 1 <= value <= 999):
+            raise HTTPException(422, "Rangos no válidos")
+        ranks[kind] = value
+    if game == "wilds":
+        ranks["mr"] = None  # Wilds no tiene Rango Maestro
+    if require_complete and (weapon_id is None
+                             or any(pieces[s] is None for s in SHOWCASE_SLOTS)):
+        raise HTTPException(
+            422, "Elige arma y las cinco piezas antes de publicar la vitrina")
+    return display_name, {"game": game, "weapon_id": weapon_id,
+                          "pieces": pieces, "ranks": ranks}
+
+
+def _showcase_weapon_item(w: dict, skills: list) -> dict:
+    return {
+        "id": w["id"], "slot": "weapon", "kind": "weapon",
+        "weapon_type": w["weapon_type_id"],
+        "weapon_type_name": w.get("weapon_type_name"),
+        "name": w["name"], "name_es": w["name_es"], "rarity": w["rarity"],
+        "attack_display": w["attack_display"], "affinity": w["affinity"] or 0,
+        "element": (w["element"] or "").lower() or None,
+        "element_display": meta.element_display(w["game_id"], w["element_value"]),
+        "element_hidden": bool(w["element_hidden"]),
+        "element2": (w.get("element2") or "").lower() or None,
+        "element2_display": meta.element_display(w["game_id"], w.get("element2_value")),
+        "defense_bonus": w["defense_bonus"] or 0,
+        "elderseal": bool(w.get("elderseal")),
+        "slots": json.loads(w["slots"] or "[]"),
+        "sharpness": json.loads(w["sharpness"]) if w.get("sharpness") else None,
+        "image": image(w), "skills": skills,
+    }
+
+
+def _showcase_armor_item(p: dict, skills: list) -> dict:
+    return {
+        "id": p["id"], "slot": p["kind"], "kind": p["kind"],
+        "name": p["name"], "name_es": p["name_es"], "rarity": p["rarity"],
+        "defense_base": p["defense_base"] or 0,
+        "defense_max": p["defense_max"] or 0,
+        "resistances": {el: p[f"res_{el}"] or 0 for el in
+                        ("fire", "water", "thunder", "ice", "dragon")},
+        "slots": json.loads(p["slots"] or "[]"),
+        "set_id": p.get("set_id"), "set_name": p.get("set_name"),
+        "set_name_es": p.get("set_name_es"),
+        "image": image(p), "skills": skills,
+    }
+
+
+def _showcase_card(display_name: str, data: dict, public_id=None,
+                   strict: bool = False) -> dict:
+    """Tarjeta completa desde ids. Con strict, un id inexistente o de otro
+    juego/hueco es 422 (publicar/vista previa); sin strict (vitrina ya
+    guardada cuyo equipo desapareció de la BD) se degrada: hueco vacío y
+    stats parciales, nunca un 500."""
+    game = data.get("game")
+    if game not in SHOWCASE_GAMES:
+        if strict:
+            raise HTTPException(422, "Juego no válido para la vitrina")
+        game = "world"
+    pieces_in = data.get("pieces") if isinstance(data.get("pieces"), dict) else {}
+    missing = []
+
+    weapon = None
+    weapon_id = data.get("weapon_id")
+    if weapon_id is not None:
+        found = rows(
+            "SELECT w.*, t.name AS weapon_type_name FROM weapons w "
+            "JOIN weapon_types t ON t.id=w.weapon_type_id "
+            "WHERE w.id=? AND w.game_id=?", weapon_id, game) \
+            if _valid_id(weapon_id) else []
+        if found:
+            sk = _skills_for("weapon_skills", "weapon_id", [weapon_id])
+            weapon = _showcase_weapon_item(found[0], sk.get(weapon_id, []))
+        elif strict:
+            raise HTTPException(422, "El arma no existe en ese juego")
+        else:
+            missing.append("weapon")
+
+    armor = {}
+    piece_ids = [pieces_in.get(s) for s in SHOWCASE_SLOTS
+                 if _valid_id(pieces_in.get(s))]
+    found_pieces = {}
+    if piece_ids:
+        for p in rows(
+                "SELECT p.*, s.name AS set_name, s.name_es AS set_name_es, "
+                "s.bonus_id, s.group_bonus_id FROM armor_pieces p "
+                "LEFT JOIN armor_sets s ON s.id=p.set_id "
+                f"WHERE p.id IN ({','.join('?' * len(piece_ids))}) "
+                "AND p.game_id=?", *piece_ids, game):
+            found_pieces[p["id"]] = p
+    piece_skills = _skills_for("armor_skills", "piece_id",
+                               list(found_pieces)) if found_pieces else {}
+    for slot in SHOWCASE_SLOTS:
+        pid = pieces_in.get(slot)
+        piece = found_pieces.get(pid) if _valid_id(pid) else None
+        if piece is not None and piece["kind"] != slot:
+            piece = None
+        if piece is not None:
+            armor[slot] = _showcase_armor_item(
+                piece, piece_skills.get(pid, []))
+        else:
+            armor[slot] = None
+            if pid is not None:
+                if strict:
+                    raise HTTPException(
+                        422, "Una pieza no existe en ese juego o hueco")
+                missing.append(slot)
+
+    chosen = [armor[s] for s in SHOWCASE_SLOTS if armor[s]]
+    # Habilidades directas de armadura + arma, sumadas y con tope del juego.
+    totals: dict[str, dict] = {}
+    for item in chosen + ([weapon] if weapon else []):
+        for sk in item["skills"]:
+            entry = totals.setdefault(sk["name"], {
+                "name": sk["name"], "name_es": sk["name_es"], "level": 0})
+            entry["level"] += sk["level"] or 0
+    if totals:
+        caps = {r["name"]: r["max_level"] for r in rows(
+            "SELECT name, max_level FROM skills WHERE game_id=?", game)}
+        for entry in totals.values():
+            cap = caps.get(entry["name"])
+            entry["raw_level"] = entry["level"]
+            entry["max_level"] = cap
+            if cap:
+                entry["level"] = min(entry["level"], cap)
+    skills = sorted(totals.values(),
+                    key=lambda s: (-s["level"], s["name_es"] or s["name"]))
+
+    # Bonus de conjunto/grupo activos según piezas del mismo set.
+    bonuses = []
+    counts: dict[int, int] = {}
+    for slot in SHOWCASE_SLOTS:
+        pid = pieces_in.get(slot)
+        piece = found_pieces.get(pid) if _valid_id(pid) else None
+        if not piece or piece["kind"] != slot:
+            continue
+        for bonus_id in (piece.get("bonus_id"), piece.get("group_bonus_id")):
+            if bonus_id:
+                counts[bonus_id] = counts.get(bonus_id, 0) + 1
+    for bonus_id, count in counts.items():
+        bonus = rows("SELECT * FROM set_bonuses WHERE id=? AND game_id=?",
+                     bonus_id, game)
+        if not bonus:
+            continue
+        active = [r for r in rows(
+            "SELECT * FROM set_bonus_ranks WHERE bonus_id=? AND pieces<=? "
+            "ORDER BY pieces DESC", bonus_id, count)]
+        if not active:
+            continue
+        rank = active[0]
+        skill_es = rows(
+            "SELECT name_es FROM skills WHERE game_id=? AND name=?",
+            game, rank["skill_name"])
+        bonuses.append({
+            "name": bonus[0]["name"], "name_es": bonus[0]["name_es"],
+            "pieces": count, "required": rank["pieces"],
+            "skill": rank["skill_name"],
+            "skill_es": skill_es[0]["name_es"] if skill_es else None,
+            "description": rank["description"],
+        })
+    bonuses.sort(key=lambda b: (-b["pieces"], b["name_es"] or b["name"]))
+
+    resistances = {el: sum(p["resistances"][el] for p in chosen)
+                   for el in ("fire", "water", "thunder", "ice", "dragon")}
+    all_slots = [lv for item in chosen + ([weapon] if weapon else [])
+                 for lv in item["slots"]]
+    ranks_in = data.get("ranks") if isinstance(data.get("ranks"), dict) else {}
+    ranks = {kind: (ranks_in.get(kind)
+                    if isinstance(ranks_in.get(kind), int)
+                    and not isinstance(ranks_in.get(kind), bool)
+                    and 1 <= ranks_in.get(kind) <= 999 else None)
+             for kind in ("mr", "hr")}
+    if game == "wilds":
+        ranks["mr"] = None
+    return {
+        "public_id": public_id,
+        "display_name": display_name or "Cazador",
+        "game": game, "game_name": SHOWCASE_GAME_NAMES[game],
+        "ranks": ranks,
+        "weapon": weapon, "armor": armor,
+        "complete": weapon is not None and len(chosen) == len(SHOWCASE_SLOTS),
+        "missing_items": missing,
+        "stats": {
+            "defense_base": sum(p["defense_base"] for p in chosen),
+            "defense_max": sum(p["defense_max"] for p in chosen)
+                           + (weapon["defense_bonus"] if weapon else 0),
+            "resistances": resistances,
+            "slots": sorted(all_slots, reverse=True),
+            "skills": skills,
+            "bonuses": bonuses,
+        },
+    }
+
+
+@app.get("/api/showcase/catalog")
+def showcase_catalog(game: str = Query(..., max_length=20),
+                     slot: str = Query(..., max_length=20),
+                     q: str = Query("", max_length=60),
+                     weapon_type: str = Query("", max_length=40),
+                     limit: int = Query(30, ge=1, le=30)):
+    """Buscador de equipo para montar la vitrina: por nombre de pieza/arma
+    o de set (suele ser el monstruo), insensible a acentos."""
+    if game not in SHOWCASE_GAMES:
+        raise HTTPException(422, "Juego no válido para la vitrina")
+    if slot != "weapon" and slot not in SHOWCASE_SLOTS:
+        raise HTTPException(422, "Hueco no válido")
+    needle = showcase.normalize_name(q)
+    if slot == "weapon":
+        if weapon_type and not rows(
+                "SELECT 1 FROM game_weapon_types WHERE game_id=? "
+                "AND weapon_type_id=?", game, weapon_type):
+            raise HTTPException(422, "Clase de arma no válida en ese juego")
+        sql = ("SELECT w.*, t.name AS weapon_type_name FROM weapons w "
+               "JOIN weapon_types t ON t.id=w.weapon_type_id "
+               "WHERE w.game_id=?")
+        args = [game]
+        if weapon_type:
+            sql += " AND w.weapon_type_id=?"
+            args.append(weapon_type)
+        candidates = rows(sql, *args)
+        haystack = lambda w: showcase.normalize_name(
+            f"{w['name']} {w['name_es'] or ''} {w['weapon_type_name']}")
+        serialize = _showcase_weapon_item
+        skills_table, fk = "weapon_skills", "weapon_id"
+    else:
+        candidates = rows(
+            "SELECT p.*, s.name AS set_name, s.name_es AS set_name_es "
+            "FROM armor_pieces p LEFT JOIN armor_sets s ON s.id=p.set_id "
+            "WHERE p.game_id=? AND p.kind=?", game, slot)
+        haystack = lambda p: showcase.normalize_name(
+            f"{p['name']} {p['name_es'] or ''} {p['set_name'] or ''} "
+            f"{p['set_name_es'] or ''}")
+        serialize = _showcase_armor_item
+        skills_table, fk = "armor_skills", "piece_id"
+    if needle:
+        candidates = [c for c in candidates if needle in haystack(c)]
+    candidates.sort(key=lambda c: (-(c["rarity"] or 0),
+                                   (c["name_es"] or c["name"]).lower()))
+    chosen = candidates[:limit]
+    sk = _skills_for(skills_table, fk, [c["id"] for c in chosen])
+    return [serialize(c, sk.get(c["id"], [])) for c in chosen]
+
+
+@app.post("/api/showcase/preview")
+async def showcase_preview(request: Request):
+    """Vista previa local sin cuenta: tarjeta y stats desde los ids."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Cuerpo JSON no válido")
+    display_name, data = _parse_showcase(body)
+    return _showcase_card(display_name, data, strict=True)
+
+
+@app.get("/api/showcase/me")
+def showcase_me(request: Request):
+    user = _showcase_user(request)
+    saved = showcase.store().get_by_sub(user["sub"])
+    if not saved:
+        return {"showcase": None}
+    return {"showcase": {
+        "public_id": saved["public_id"], "is_public": saved["is_public"],
+        "display_name": saved["display_name"], **saved["showcase"],
+        "card": _showcase_card(saved["display_name"], saved["showcase"],
+                               public_id=saved["public_id"]),
+    }}
+
+
+@app.put("/api/showcase/me")
+async def showcase_put(request: Request):
+    """Guarda/publica la vitrina propia. El ID público se genera la
+    primera vez y se conserva; despublicar es is_public=false."""
+    user = _showcase_user(request)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Cuerpo JSON no válido")
+    is_public = body.get("is_public", False) if isinstance(body, dict) else False
+    if not isinstance(is_public, bool):
+        raise HTTPException(422, "Visibilidad no válida")
+    display_name, data = _parse_showcase(body, require_complete=is_public)
+    if not display_name:
+        display_name = (user.get("name") or "Cazador")[:40]
+    # Validar equipo antes de guardar nada: ids de otro juego/hueco fuera.
+    card = _showcase_card(display_name, data, strict=True)
+    saved = showcase.store().upsert(user["sub"], display_name, data, is_public)
+    card["public_id"] = saved["public_id"]
+    return {"public_id": saved["public_id"], "is_public": saved["is_public"],
+            "display_name": saved["display_name"], **saved["showcase"],
+            "card": card}
+
+
+@app.post("/api/showcase/me/unpublish")
+def showcase_unpublish(request: Request):
+    user = _showcase_user(request)
+    saved = showcase.store().set_public(user["sub"], False)
+    if not saved:
+        raise HTTPException(404, "Aún no tienes vitrina guardada")
+    return {"public_id": saved["public_id"], "is_public": False}
+
+
+@app.get("/api/showcase/search")
+def showcase_search(request: Request, q: str = Query("", max_length=60)):
+    """Buscar vitrinas públicas por ID exacto o nombre parcial.
+
+    Requiere sesión: la vitrina es para ver a tu amigo, no un directorio
+    abierto a scripts. Sin consulta útil no se lista nada."""
+    _showcase_user(request)
+    results = []
+    for saved in showcase.store().search(q, limit=20):
+        card = _showcase_card(saved["display_name"], saved["showcase"],
+                              public_id=saved["public_id"])
+        results.append({
+            "public_id": saved["public_id"],
+            "display_name": saved["display_name"],
+            "game": card["game"], "game_name": card["game_name"],
+            "ranks": card["ranks"], "weapon": card["weapon"],
+            "updated_at": saved["updated_at"],
+        })
+    return {"results": results}
+
+
+@app.get("/api/showcase/public/{public_id}")
+def showcase_public(request: Request,
+                    public_id: str = Path(..., max_length=20)):
+    _showcase_user(request)
+    normalized = showcase.normalize_public_id(public_id)
+    saved = showcase.store().get_public(normalized) if normalized else None
+    if not saved:
+        raise HTTPException(404, "No hay ninguna vitrina pública con ese ID")
+    return _showcase_card(saved["display_name"], saved["showcase"],
+                          public_id=saved["public_id"])
 
 
 @app.get("/thumb")

@@ -1755,7 +1755,8 @@ class HuntService:
               weapon_id: int | None = None,
               owned_talismans: list | None = None,
               talismans_only: bool = False,
-              duo_role: dict | None = None) -> dict | None:
+              duo_role: dict | None = None,
+              pinned_for_partner: bool = False) -> dict | None:
         """first_hunt (por defecto True): aún no has cazado a este monstruo, así que su
         propio equipo no puede formar parte de la build para derrotarlo por primera vez.
         missing: exclusiones manuales extra (compatibilidad). hunted: especiales que el
@@ -1783,7 +1784,8 @@ class HuntService:
         key = (monster_id, rank, weapon_type, tier_idx, player_rank, missing - hunted,
                first_hunt, relevant_hunted, weapon_id,
                tuple(sorted(owned_decos.items())) if owned_decos is not None else None,
-               talisman_cache_key(owned_talismans, talismans_only), duo_key)
+               talisman_cache_key(owned_talismans, talismans_only), duo_key,
+               pinned_for_partner if weapon_id is not None else None)
         with self._key_lock(key):
             hit = self._cache_get(key)
             if hit is not None:
@@ -1898,11 +1900,19 @@ class HuntService:
             build["pinned_weapon"] = weapon_id is not None
             build["pinned_weapon_warning"] = None
             if weapon_id is not None:
-                build["explanation"].insert(0,
-                    f"Arma fijada por ti: {build['weapon']['name_es'] or build['weapon']['name']}. "
-                    "Armadura, joyas y cigua se han recalculado para esta arma; "
-                    "la comparación de «Por qué esta arma» sigue visible y puedes "
-                    "volver a la recomendada con un clic.")
+                if pinned_for_partner:
+                    build["explanation"].insert(0,
+                        f"Arma de tu compañero fijada por ti: "
+                        f"{build['weapon']['name_es'] or build['weapon']['name']}. "
+                        "Su armadura, joyas y cigua se han recalculado para "
+                        "esta arma; quítala en los controles de dúo para volver "
+                        "a la recomendada.")
+                else:
+                    build["explanation"].insert(0,
+                        f"Arma fijada por ti: {build['weapon']['name_es'] or build['weapon']['name']}. "
+                        "Armadura, joyas y cigua se han recalculado para esta arma; "
+                        "la comparación de «Por qué esta arma» sigue visible y puedes "
+                        "volver a la recomendada con un clic.")
                 pinned = next((w for w in data.weapons if w["id"] == weapon_id), None)
                 blockers = _weapon_blockers(data, pinned, data.blocked(tier),
                                              player_rank) if pinned else []
@@ -1910,10 +1920,16 @@ class HuntService:
                     # Se permite fijarla igualmente, pero el supuesto queda
                     # claro: según «Mi progreso» aún no podrías forjarla.
                     build["pinned_weapon_warning"] = (
-                        "⚠ Según tu progreso aún no podrías forjar esta arma: "
-                        f"requiere {', '.join(blockers)}. La build se calcula "
-                        "igualmente, como si ya la tuvieras; marca el monstruo "
-                        "en «Mi progreso» si ya lo has cazado.")
+                        ("⚠ Según el progreso marcado de tu compañero aún no "
+                         "podría forjar esta arma: "
+                         f"requiere {', '.join(blockers)}. La build se calcula "
+                         "igualmente, como si ya la tuviera; marca ese monstruo "
+                         "como cazado por tu compañero si ya lo ha derrotado.")
+                        if pinned_for_partner else
+                        ("⚠ Según tu progreso aún no podrías forjar esta arma: "
+                         f"requiere {', '.join(blockers)}. La build se calcula "
+                         "igualmente, como si ya la tuvieras; marca el monstruo "
+                         "en «Mi progreso» si ya lo has cazado."))
                     build["explanation"].insert(1, build["pinned_weapon_warning"])
             build["mantles"], build["mantles_note"] = recommend_mantles(
                 m, rank, player_rank, weapon_type)
@@ -1970,15 +1986,14 @@ class HuntService:
             return build
 
     # -------------------------------------------------------------- modo dúo
-    def _duo_weapon_estimates(self, monster_id, rank, hunters, missing,
-                              first_hunt, hunted):
+    def _duo_weapon_estimates(self, monster_id, rank, hunters, missing):
         """Mejor arma y mejor arma de cada estado por cazador, con el daño
         estimado del modelo. Es lo que decide quién lleva estado sin tener
         que calcular builds extra: solo se calculan las dos finales."""
         out = []
         for h in hunters:
             stage = self._stage(monster_id, rank, h["player_rank"], missing,
-                                first_hunt, hunted)
+                                h["first_hunt"], h["hunted"])
             if not stage:
                 return None
             m, data, tier, exps, excludes, blocked, target, _plan = stage
@@ -2014,12 +2029,16 @@ class HuntService:
             partner_rank: int | None = None, missing: frozenset = frozenset(),
             owned_decos: dict | None = None, first_hunt: bool = True,
             hunted: frozenset = frozenset(), owned_talismans: list | None = None,
-            talismans_only: bool = False, safer: str = "partner") -> dict | None:
+            talismans_only: bool = False, safer: str = "partner",
+            partner_hunted: frozenset | None = None,
+            partner_weapon_id: int | None = None) -> dict | None:
         """Builds de dúo con papeles repartidos contra un monstruo.
 
-        Tu build respeta tu progreso/inventario; la del compañero usa el
-        mismo desbloqueo de progreso pero sin inventario de adornos propio
-        (adornos ideales del rango, supuesto realista) y su propio rango.
+        Tu build respeta tu progreso/inventario. La del compañero usa su
+        propio progreso si se indica (partner_hunted; None = hereda el tuyo,
+        como antes), su rango y, si se fija, su arma real
+        (partner_weapon_id); sin inventario de adornos propio (adornos
+        ideales del rango, supuesto realista).
         safer: quién va más seguro, «player», «partner» o «none»."""
         if safer not in ("player", "partner", "none"):
             return None
@@ -2029,22 +2048,65 @@ class HuntService:
         if not m or rank not in m["build_ranks"] \
                 or rank not in RANK_EXPANSION.get(m["game_id"], {}):
             return None
+        # Progreso del compañero: si Javier lo ha marcado, manda el suyo
+        # (especiales desbloqueados y primera cacería solo para él); si no
+        # se indica, hereda el de Javier como en la primera versión.
+        partner_own_progress = partner_hunted is not None
+        p_hunted = frozenset(partner_hunted) if partner_own_progress else hunted
+        p_first = (monster_id not in p_hunted) if partner_own_progress else first_hunt
+        # Arma real del compañero fijada: debe existir en este juego y ser
+        # de su clase; si no, no hay dúo (la API lo convierte en 4xx).
+        pinned = None
+        if partner_weapon_id is not None:
+            row = conn.execute(
+                "SELECT * FROM weapons WHERE id=? AND game_id=? "
+                "AND weapon_type_id=?",
+                (partner_weapon_id, m["game_id"], partner_weapon)).fetchone()
+            if not row or not (row["attack_raw"] or 0) > 0:
+                return None
+            pinned = dict(row)
         hunters = [
             dict(who="player", label="Tú", weapon_type=player_weapon,
-                 player_rank=player_rank),
+                 player_rank=player_rank, hunted=hunted,
+                 first_hunt=first_hunt),
             dict(who="partner", label="Compañero", weapon_type=partner_weapon,
-                 player_rank=partner_rank),
+                 player_rank=partner_rank, hunted=p_hunted,
+                 first_hunt=p_first),
         ]
         estimates = self._duo_weapon_estimates(
-            monster_id, rank, hunters, missing, first_hunt, hunted)
+            monster_id, rank, hunters, missing)
         if estimates is None:
             return None
+        pinned_element = ((pinned.get("element") or "").lower() or None) \
+            if pinned else None
+        pinned_status = pinned_element if (
+            pinned and pinned_element in STATUS_ES
+            and pinned.get("element_value")
+            and not pinned.get("element_hidden")) else None
 
         # --- Reparto de estado: uno lo lleva, el otro va a daño.
         status_info = dict(assigned=False, carrier=None, status=None,
                            status_es=None, stars=0, estimated_loss_pct=None,
                            weapon=None, reason="")
-        if m["name"] in PHASE_MONSTERS:
+        if pinned_status:
+            # Su arma real ya lleva estado: manda ella. No se asigna otro
+            # estado a Javier ni se dice que el compañero va sin estado.
+            stars = m["weaknesses"].get(("status", pinned_status), 0)
+            status_info = dict(
+                assigned=True, carrier="partner", status=pinned_status,
+                status_es=STATUS_ES[pinned_status], stars=stars,
+                estimated_loss_pct=None,
+                weapon=pinned["name_es"] or pinned["name"], pinned=True,
+                reason=(
+                    f"Compañero lleva {STATUS_ES[pinned_status]} porque su "
+                    f"arma fijada ({pinned['name_es'] or pinned['name']}) ya "
+                    f"lo lleva"
+                    + (f" y {m['name_es'] or m['name']} es débil "
+                       f"({'★' * stars})" if stars >= 2 else
+                       f", aunque {m['name_es'] or m['name']} no sea "
+                       "especialmente débil a ese estado")
+                    + ". Tú vas a daño sin estado, que duplicarlo no compensa."))
+        elif m["name"] in PHASE_MONSTERS:
             status_info["reason"] = (
                 f"Sin estado asignado: contra {m['name_es'] or m['name']} manda "
                 "el elemento de cada fase/misión, así que los dos vais a daño "
@@ -2056,6 +2118,8 @@ class HuntService:
                 if stars < 2:
                     continue
                 for i, est in enumerate(estimates):
+                    if pinned and i == 1:
+                        continue  # su arma real no lleva estado: no se la cambiamos
                     cand = est["by_status"].get(status)
                     if not cand:
                         continue
@@ -2101,6 +2165,13 @@ class HuntService:
                     "Sin estado asignado: este monstruo no es débil a ningún "
                     "estado (★★ o más), así que los dos vais a daño.")
 
+        if pinned and not pinned_status and not status_info["assigned"]:
+            status_info["reason"] += (
+                f" El arma fijada de tu compañero "
+                f"({pinned['name_es'] or pinned['name']}) no lleva estado y "
+                "se respeta tal cual.")
+        status_info.setdefault("pinned", bool(pinned_status))
+
         # --- Papeles: seguro, rompe-partes y estado por cazador.
         safe_idx = {"player": 0, "partner": 1}.get(safer)
         breaker_idx = 1 - safe_idx if safe_idx is not None else 1
@@ -2122,11 +2193,13 @@ class HuntService:
                                talismans_only=talismans_only,
                                duo_role=h["role"])
             else:
-                # Compañero sin inventario propio en el MVP: adornos ideales
-                # del rango con el supuesto realista, sin talismanes tuyos.
+                # Compañero sin inventario de adornos propio: ideales del
+                # rango con el supuesto realista, sin talismanes tuyos; pero
+                # con SU progreso marcado y SU arma fijada si los hay.
                 b = self.build(monster_id, rank, h["weapon_type"], h["player_rank"],
-                               missing, None, first_hunt, hunted,
-                               duo_role=h["role"])
+                               missing, None, h["first_hunt"], h["hunted"],
+                               weapon_id=partner_weapon_id,
+                               duo_role=h["role"], pinned_for_partner=True)
             if not b:
                 return None
             builds.append(copy.deepcopy(b))  # no mutar la build cacheada
@@ -2208,10 +2281,20 @@ class HuntService:
             "Mejora de balance 1 en las dos builds: vuestros golpes no os "
             "interrumpís entre vosotros.")
         assumptions = [
-            "Compañero sin inventario: su build usa adornos ideales del rango "
-            "(supuesto realista) y el mismo progreso desbloqueado que tú; si "
-            "su caja de adornos es peor, su build real rendirá algo menos.",
+            "Compañero sin inventario de adornos: su build usa adornos "
+            "ideales del rango (supuesto realista); si su caja de adornos es "
+            "peor, su build real rendirá algo menos. "
+            + (f"Su progreso es el que has marcado para él "
+               f"({len(p_hunted)} monstruos cazados), no el tuyo."
+               if partner_own_progress else
+               "Aún no has marcado su progreso: hereda el tuyo; márcalo en "
+               "los controles de dúo si ha cazado especiales que tú no."),
         ]
+        if pinned:
+            assumptions.append(
+                f"Arma de tu compañero fijada por ti: "
+                f"{pinned['name_es'] or pinned['name']}. Su build se calcula "
+                "alrededor de ella, aunque el modelo recomendaría otra.")
         if ctx["master_gear_only"]:
             assumptions.append(
                 f"{m['name_es'] or m['name']} solo tiene misión de Rango Alto: "
@@ -2231,6 +2314,10 @@ class HuntService:
                          weapon_type=hunters[1]["weapon_type"],
                          player_rank=hunters[1]["player_rank"],
                          role=hunters[1]["role"], parts=hunters[1]["parts"],
+                         hunted=sorted(p_hunted),
+                         own_progress=partner_own_progress,
+                         first_hunt=bool(p_first and monster_id not in p_hunted),
+                         pinned_weapon_id=partner_weapon_id,
                          build=hunters[1]["build"]),
             plan=dict(notes=plan_notes),
             assumptions=assumptions,

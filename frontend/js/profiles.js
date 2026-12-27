@@ -16,7 +16,7 @@
 export const PROFILES_KEY = "mh:profiles:v1";
 export const LEGACY_PREFIXES = [
   "missing:", "hunted:", "decos:", "decosActive:",
-  "talismans:", "talismansOnly:", "rank:", "equipment:",
+  "talismans:", "talismansOnly:", "rank:", "equipment:", "showcase:", "duo:",
 ];
 export const WEAPONS_ES = [
   "Espada larga", "Espada y escudo", "Espadas dobles", "Espadón", "Martillo",

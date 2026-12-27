@@ -1,5 +1,5 @@
-import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=14";
-import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=14";
+import { classIcon, MONSTERS, ARMOR_ICONS, CHARM_ICON, JEWEL_ICON, UNKNOWN_MONSTER, LOCK } from "./icons.js?v=16";
+import { PROFILES_KEY, WEAPONS_ES, loadProfiles, activeProfile, newProfile, sanitizeCard, exportProfile, importProfile, huntedSummary } from "./profiles.js?v=16";
 
 // ------------------------------------------------------------------ utilidades
 const $app = document.getElementById("app");
@@ -930,6 +930,26 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     : (partnerRankStored ?? myRank);
   const duoSafer = ["player", "partner", "none"].includes(store.get("duo:safer", null))
     ? store.get("duo:safer", null) : "partner";
+  // Progreso propio del compañero: clave ausente = hereda el tuyo (como la
+  // primera versión); en cuanto marcas algo, manda su lista. Su arma real
+  // fijada se guarda con juego y clase para no colar una de otra clase.
+  const partnerHuntedKey = `duo:partnerHunted:${m.game_id}`;
+  const partnerHuntedStored = store.get(partnerHuntedKey, null);
+  const partnerOwnProgress = Array.isArray(partnerHuntedStored);
+  const partnerHunted = partnerOwnProgress ? partnerHuntedStored : getHunted(m.game_id);
+  const partnerPinnedStored = store.get("duo:partnerPinnedWeapon", null);
+  const partnerPinned = (partnerPinnedStored
+    && partnerPinnedStored.game_id === m.game_id
+    && partnerPinnedStored.weapon_type === partnerWeapon)
+    ? partnerPinnedStored : null;
+  const partnerMonsters = duoMode
+    ? await api(`/api/monsters?game=${encodeURIComponent(m.game_id)}`).catch(() => [])
+    : [];
+  const partnerSpecials = new Set(SPECIAL_MONSTERS[m.game_id] || []);
+  const partnerMonsterRows = [...partnerMonsters].sort((a, b) =>
+    (b.id === m.id) - (a.id === m.id)
+    || (partnerSpecials.has(b.name) - partnerSpecials.has(a.name))
+    || (a.name_es || a.name).localeCompare(b.name_es || b.name, "es"));
   $app.innerHTML = `<div class="page fade-in">
     ${crumbs([["Cacería", "#/caceria"], [g.name, `#/caceria/${m.game_id}`], [m.name_es || m.name]])}
     <header class="plaque tex-leather frame-bronze">
@@ -982,7 +1002,40 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
               <option value="none" ${duoSafer === "none" ? "selected" : ""}>Ninguno, los dos a daño</option>
             </select></label>
         </div>
-        <small class="duo-note">Compañero sin inventario: su build usa adornos ideales del rango y tu mismo progreso desbloqueado.</small>` : ""}
+        <div class="duo-extra">
+          <div class="duo-weapon-pin">
+            <label>Su arma real (opcional)
+              <input id="duo-partner-weapon-q" class="search" type="search"
+                placeholder="Busca su arma o el monstruo…"
+                aria-label="Buscar el arma real de tu compañero"></label>
+            ${partnerPinned ? `<p class="duo-pinned">★ Arma de tu compañero fijada por ti:
+              <b>${esc(partnerPinned.name_es || partnerPinned.name)}</b>
+              <button type="button" class="mon-chip off" data-duo-unpin>Quitar y usar la recomendada</button></p>`
+              : `<small>Si la fijas, su build se recalcula alrededor de ella.</small>`}
+            <div id="duo-partner-weapon-results" class="duo-weapon-results"></div>
+          </div>
+          <details class="duo-progress">
+            <summary>Monstruos cazados por tu compañero (${partnerHunted.length})${partnerOwnProgress ? "" : " · heredando tu progreso"}</summary>
+            <p class="duo-note">Marca los especiales que él sí ha cazado y su equipo se desbloquea en su build. Si marcas el objetivo, para él no es primera cacería.</p>
+            <div class="ws-filters">
+              <button type="button" class="mon-chip" data-duo-same-progress>Mismo progreso que yo</button>
+              <button type="button" class="mon-chip off" data-duo-clear-progress>Limpiar su progreso</button>
+            </div>
+            <input id="duo-partner-hunted-q" class="search" type="search"
+              placeholder="Buscar monstruo…" aria-label="Buscar monstruo cazado por tu compañero">
+            <div class="duo-progress-list">
+              ${partnerMonsterRows.map((x) => `<label class="duo-check"
+                data-search="${esc((x.name_es || x.name).toLowerCase())} ${esc(x.name.toLowerCase())}">
+                <input type="checkbox" data-partner-hunted="${x.id}"
+                  data-name="${esc(x.name)}" data-name-es="${esc(x.name_es || "")}"
+                  data-icon="${esc(x.icon || "")}"
+                  ${partnerHunted.some((y) => y.id === x.id) ? "checked" : ""}>
+                <span>${esc(x.name_es || x.name)}${x.id === m.id ? " · objetivo" : partnerSpecials.has(x.name) ? " · especial" : ""}</span>
+              </label>`).join("")}
+            </div>
+          </details>
+        </div>
+        <small class="duo-note">Compañero sin inventario de adornos: su build usa adornos ideales del rango${partnerOwnProgress ? " y su progreso marcado" : " y, de momento, tu progreso"}.</small>` : ""}
       </div>
     </div>
     ${m.notes?.length ? `<div class="notice mine variant-note">★ ${m.notes.map(esc).join(" ")}</div>` : ""}
@@ -1028,7 +1081,7 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
     }));
   document.getElementById("duo-partner-weapon")?.addEventListener("change", (e) => {
     store.set("duo:partnerWeapon", e.target.value);
-    if (weapon) loadBuild();
+    viewMonster(gameId, monsterId, rank, weapon);
   });
   document.getElementById("duo-safer")?.addEventListener("change", (e) => {
     store.set("duo:safer", e.target.value);
@@ -1043,6 +1096,69 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
   });
   partnerRankInput?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") e.target.dispatchEvent(new Event("change"));
+  });
+  // Arma real del compañero: buscador del catálogo (nombre o set/monstruo)
+  // de su clase; al pincharla queda fijada y la build se recalcula.
+  const partnerWeaponQ = document.getElementById("duo-partner-weapon-q");
+  const partnerWeaponResults = document.getElementById("duo-partner-weapon-results");
+  let partnerWeaponTimer = null;
+  partnerWeaponQ?.addEventListener("input", () => {
+    clearTimeout(partnerWeaponTimer);
+    const q = partnerWeaponQ.value.trim();
+    if (q.length < 2) { partnerWeaponResults.innerHTML = ""; return; }
+    partnerWeaponTimer = setTimeout(async () => {
+      try {
+        const items = await api(`/api/showcase/catalog?game=${encodeURIComponent(m.game_id)}&slot=weapon&weapon_type=${encodeURIComponent(partnerWeapon)}&q=${encodeURIComponent(q)}&limit=12`);
+        partnerWeaponResults.innerHTML = items.length
+          ? items.map((w) => `<button type="button" class="duo-weapon-item"
+              data-duo-weapon-pick="${w.id}" data-name="${esc(w.name)}"
+              data-name-es="${esc(w.name_es || "")}">
+              <b>${esc(w.name_es || w.name)}</b> ${rarTag(w.rarity)}
+              <span>ATQ ${esc(w.attack_display)}${w.element ? ` · ${esc((ELEMENTS[w.element] || [w.element])[0])} ${esc(w.element_display ?? "")}` : ""}</span>
+            </button>`).join("")
+          : `<p class="duo-note">Sin armas con esa búsqueda en su clase.</p>`;
+        partnerWeaponResults.querySelectorAll("[data-duo-weapon-pick]").forEach((b) =>
+          b.addEventListener("click", () => {
+            store.set("duo:partnerPinnedWeapon", {
+              id: parseInt(b.dataset.duoWeaponPick, 10), name: b.dataset.name,
+              name_es: b.dataset.nameEs || null, game_id: m.game_id,
+              weapon_type: partnerWeapon,
+            });
+            viewMonster(gameId, monsterId, rank, weapon);
+          }));
+      } catch (err) {
+        partnerWeaponResults.innerHTML = `<p class="duo-note">No se pudo buscar: ${esc(err.message)}</p>`;
+      }
+    }, 250);
+  });
+  document.querySelectorAll("[data-duo-unpin]").forEach((b) =>
+    b.addEventListener("click", () => {
+      store.set("duo:partnerPinnedWeapon", null);
+      viewMonster(gameId, monsterId, rank, weapon);
+    }));
+  // Progreso del compañero: cada cambio materializa su lista propia.
+  document.querySelectorAll("[data-partner-hunted]").forEach((box) =>
+    box.addEventListener("change", () => {
+      let list = partnerHunted.filter((x) => x.id !== parseInt(box.dataset.partnerHunted, 10));
+      if (box.checked) list.push({ id: parseInt(box.dataset.partnerHunted, 10),
+        name: box.dataset.name, name_es: box.dataset.nameEs || null,
+        icon: box.dataset.icon || null });
+      store.set(partnerHuntedKey, list);
+      viewMonster(gameId, monsterId, rank, weapon);
+    }));
+  document.querySelector("[data-duo-same-progress]")?.addEventListener("click", () => {
+    store.set(partnerHuntedKey, getHunted(m.game_id));
+    viewMonster(gameId, monsterId, rank, weapon);
+  });
+  document.querySelector("[data-duo-clear-progress]")?.addEventListener("click", () => {
+    store.set(partnerHuntedKey, []);
+    viewMonster(gameId, monsterId, rank, weapon);
+  });
+  document.getElementById("duo-partner-hunted-q")?.addEventListener("input", (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    document.querySelectorAll(".duo-check").forEach((row) => {
+      row.style.display = !q || row.dataset.search.includes(q) ? "" : "none";
+    });
   });
   if (!weapon) return;
   // Arma fijada al pinchar una alternativa de «Por qué esta arma» o una del
@@ -1363,6 +1479,9 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
         owned_decos: qs.get("owned_decos") || "",
         owned_talismans: qs.get("owned_talismans") || "",
         talismans_only: qs.get("talismans_only") === "1",
+        partner_hunted: partnerOwnProgress
+          ? partnerHunted.map((x) => x.id) : null,
+        partner_weapon_id: partnerPinned ? partnerPinned.id : null,
       }),
     });
     const d = await resp.json();
@@ -1375,6 +1494,8 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
         role.safe ? "Más seguro" : "",
         role.partbreaker ? "Rompe-partes" : "",
         h.parts?.[0] ? `Parte: ${esc(h.parts[0].part_es)}` : "",
+        h.who === "partner" && h.pinned_weapon_id ? "Arma fijada por ti" : "",
+        h.who === "partner" && h.own_progress ? "Su progreso" : "",
       ].filter(Boolean);
       return `<section class="tier duo-hunter">
         <div class="tier-head tex-leather frame-bronze">
@@ -1382,6 +1503,9 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
           <div><h2>${esc(wt?.name || h.weapon_type)}</h2>
             <p>${h.player_rank ? `${rankLbl} ${esc(h.player_rank)}` : "Mejor equipo del rango"}${h.who === "partner" ? " · adornos ideales del rango" : ""}</p>
             ${tags.length ? `<div class="monsters">${tags.map((t) => `<span class="chip">${t}</span>`).join("")}</div>` : ""}
+            ${h.who === "partner" && h.pinned_weapon_id
+              ? `<p class="duo-pinned">Arma de tu compañero fijada por ti.
+                 <button type="button" class="mon-chip off" data-duo-unpin-card>Quitar y usar la recomendada</button></p>` : ""}
           </div>
         </div>${buildHtml(h.build, { duo: true })}</section>`;
     };
@@ -1400,6 +1524,10 @@ async function viewMonster(gameId, monsterId, rank, weapon) {
       </div>
       <div class="duo-grid">${hunterCard(d.player)}${hunterCard(d.partner)}</div>
     </section>`;
+    document.querySelector("[data-duo-unpin-card]")?.addEventListener("click", () => {
+      store.set("duo:partnerPinnedWeapon", null);
+      viewMonster(gameId, monsterId, rank, weapon);
+    });
     document.getElementById("hunt-result").scrollIntoView({ behavior: "smooth" });
   };
   const loadBuild = async () => {
@@ -1820,6 +1948,477 @@ async function viewTalismans(gameId) {
 }
 
 
+
+// ------------------------------------------------------------------ vitrina
+// Tarjeta para lucir tu set y ver el de un amigo buscándolo por nombre o
+// por su ID público. Se monta en local sin cuenta; publicar y buscar
+// requieren sesión Google y solo se ven vitrinas públicas (opt-in).
+const SHOWCASE_KEY = "showcase:local";
+const SHOWCASE_GAMES = [
+  { id: "world", name: "World / Iceborne", mr: true },
+  { id: "rise", name: "Rise / Sunbreak", mr: true },
+  { id: "wilds", name: "Wilds", mr: false },
+];
+const SHOWCASE_SLOTS = [
+  ["weapon", "Arma"], ["head", "Casco"], ["chest", "Peto"],
+  ["arms", "Brazales"], ["waist", "Faja"], ["legs", "Grebas"],
+];
+const SHOWCASE_WEAPON_TYPES = [
+  ["great-sword", "Espadón"], ["long-sword", "Espada larga"],
+  ["sword-and-shield", "Espada y escudo"], ["dual-blades", "Espadas dobles"],
+  ["hammer", "Martillo"], ["hunting-horn", "Cornamusa"],
+  ["lance", "Lanza"], ["gunlance", "Lanza pistola"],
+  ["switch-axe", "Hacha espada"], ["charge-blade", "Hacha cargada"],
+  ["insect-glaive", "Glaive insecto"], ["light-bowgun", "Ballesta ligera"],
+  ["heavy-bowgun", "Ballesta pesada"], ["bow", "Arco"],
+];
+const RES_ES = { fire: "Fuego", water: "Agua", thunder: "Rayo", ice: "Hielo", dragon: "Dragón" };
+
+function emptyShowcase() {
+  return { game: "world", weapon_type: "dual-blades", weapon_id: null,
+           pieces: { head: null, chest: null, arms: null, waist: null, legs: null },
+           public_id: null, is_public: false };
+}
+function sanitizeShowcase(raw) {
+  const out = emptyShowcase();
+  if (!raw || typeof raw !== "object") return out;
+  if (SHOWCASE_GAMES.some((g) => g.id === raw.game)) out.game = raw.game;
+  if (SHOWCASE_WEAPON_TYPES.some(([id]) => id === raw.weapon_type)) {
+    out.weapon_type = raw.weapon_type;
+  }
+  const id = (v) => (Number.isInteger(v) && v > 0 && v <= 1000000 ? v : null);
+  out.weapon_id = id(raw.weapon_id);
+  for (const slot of ["head", "chest", "arms", "waist", "legs"]) {
+    out.pieces[slot] = id(raw.pieces?.[slot]);
+  }
+  out.public_id = typeof raw.public_id === "string" && /^[A-Z2-9]{8}$/.test(raw.public_id)
+    ? raw.public_id : null;
+  out.is_public = raw.is_public === true;
+  return out;
+}
+const showcaseComplete = (s) => s.weapon_id != null
+  && Object.values(s.pieces).every((v) => v != null);
+
+async function showcaseFetch(path, options = {}) {
+  const r = await fetch(path, options);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `Error ${r.status}`);
+  return data;
+}
+
+function showcaseItemHtml(item, slot, label) {
+  if (!item) {
+    return `<div class="showcase-item empty">${iconFrame({ kind: slot })}
+      <div><div class="kind">${esc(label)}</div>
+      <div class="ename dim">Sin elegir</div></div></div>`;
+  }
+  const stats = slot === "weapon"
+    ? `<span class="stat">${esc(item.weapon_type_name || "Arma")}</span>
+       <span class="stat">Ataque <b>${esc(item.attack_display)}</b></span>
+       ${elem(item.element, item.element_display, item.element_hidden)}
+       ${elem(item.element2, item.element2_display)}
+       ${item.affinity ? `<span class="stat">Afinidad <b>${item.affinity > 0 ? "+" : ""}${esc(item.affinity)}%</b></span>` : ""}
+       ${item.defense_bonus ? `<span class="stat">Defensa <b>+${esc(item.defense_bonus)}</b></span>` : ""}`
+    : `<span class="stat">DEF <b>${esc(item.defense_max)}</b>${item.defense_base !== item.defense_max ? ` <small>(${esc(item.defense_base)} base)</small>` : ""}</span>
+       ${item.set_name ? `<span class="stat">${esc(item.set_name_es || item.set_name)}</span>` : ""}`;
+  return `<div class="showcase-item ${rc(item.rarity)}">
+    ${iconFrame({ image: item.image, rarity: item.rarity,
+                  type: item.weapon_type, kind: slot, size: "lg" })}
+    <div><div class="kind">${esc(label)} ${rarTag(item.rarity)}</div>
+      <div class="ename">${nm(item)}${item.name_es && item.name_es !== item.name ? ` <small>${esc(item.name)}</small>` : ""}</div>
+      <div class="row">${stats}${slots(item.slots)}</div>
+      ${item.skills?.length ? `<div class="row">${skillChips(item.skills, () => true)}</div>` : ""}
+    </div></div>`;
+}
+
+function showcaseCardHtml(card) {
+  if (!card) return `<div class="showcase-card tex-leather frame-bronze"><p class="dim">Elige tu equipo para ver la tarjeta.</p></div>`;
+  const st = card.stats || {};
+  const rankBits = [
+    card.ranks?.mr ? `<span>RM <b>${esc(card.ranks.mr)}</b></span>` : "",
+    card.ranks?.hr ? `<span>RC <b>${esc(card.ranks.hr)}</b></span>` : "",
+  ].filter(Boolean).join("");
+  const resistances = Object.entries(st.resistances || {}).map(([el, v]) =>
+    `<span class="showcase-res ${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${RES_ES[el]} <b>${v > 0 ? "+" : ""}${esc(v)}</b></span>`).join("");
+  return `<article class="showcase-card tex-leather frame-bronze" data-game="${esc(card.game)}"
+      aria-label="Vitrina de ${esc(card.display_name)}">
+    <header class="showcase-head">
+      <div><div class="eyebrow">Vitrina · ${esc(card.game_name)}</div>
+        <h3>${esc(card.display_name)}</h3>
+        ${rankBits ? `<p class="showcase-ranks">${rankBits}</p>` : ""}</div>
+      ${card.public_id ? `<div class="showcase-id"><span>ID de cazador</span><b>${esc(card.public_id)}</b></div>` : ""}
+    </header>
+    <div class="showcase-weapon">${showcaseItemHtml(card.weapon, "weapon", "Arma")}</div>
+    <div class="showcase-armor">
+      ${SHOWCASE_SLOTS.slice(1).map(([slot, label]) => showcaseItemHtml(card.armor?.[slot], slot, label)).join("")}
+    </div>
+    <section class="showcase-stats">
+      <div class="showcase-stat-grid">
+        <div><span>Defensa mejorada</span><b>${esc(st.defense_max ?? 0)}</b>
+          <small>${esc(st.defense_base ?? 0)} base</small></div>
+        <div><span>Huecos</span><b>${st.slots?.length ? slots(st.slots) : "—"}</b></div>
+      </div>
+      <div class="showcase-resistances">${resistances}</div>
+      ${st.bonuses?.length ? `<div class="showcase-bonuses">${st.bonuses.map((b) =>
+        `<span class="skill key">${esc(b.name_es || b.name)} · ${esc(b.pieces)} pzs → ${esc(b.skill_es || b.skill)}</span>`).join("")}</div>` : ""}
+      ${st.skills?.length ? `<div class="showcase-skills">${st.skills.map((s) =>
+        `<span class="skill">${esc(s.name_es || s.name)} ${esc(s.level)}${s.max_level ? `/${esc(s.max_level)}` : ""}</span>`).join("")}</div>` : ""}
+      <p class="showcase-note">Sin adornos ni talismán en la vitrina: equipo y habilidades de las piezas.</p>
+      ${card.missing_items?.length ? `<p class="showcase-note warn">Algún equipo guardado ya no está en los datos y se enseña el hueco vacío.</p>` : ""}
+    </section>
+  </article>`;
+}
+
+function showcaseSectionHtml(auth) {
+  return `<section class="showcase-section tex-leather frame-bronze" aria-label="Mi vitrina">
+    <div class="showcase-section-head">
+      <div><div class="eyebrow">Vitrina de cazador</div>
+        <h2>Tu set, para lucirlo</h2>
+        <p>Elige juego, arma y las cinco piezas. Se guarda en este perfil aunque no
+        inicies sesión. Si la publicas, tu amigo podrá buscarte por tu nombre o
+        por tu ID de cazador y ver lo que llevas.</p></div>
+      <a class="pf-btn" href="#/vitrina">Buscar cazadores</a>
+    </div>
+    <div class="showcase-layout">
+      <div class="showcase-editor">
+        <div class="tabs showcase-game-tabs" role="group" aria-label="Juego de la vitrina">
+          ${SHOWCASE_GAMES.map((g) => `<button type="button" class="tab" data-showcase-game="${g.id}">${esc(g.name)}</button>`).join("")}
+        </div>
+        <label class="showcase-type-label">Clase de arma
+          <select id="showcase-weapon-type" class="search">
+            ${SHOWCASE_WEAPON_TYPES.map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join("")}
+          </select></label>
+        ${SHOWCASE_SLOTS.map(([slot, label]) => `
+        <div class="showcase-picker" data-showcase-picker="${slot}">
+          <label>${esc(label)}
+            <input class="search" type="search" maxlength="60" autocomplete="off"
+              data-showcase-q="${slot}" placeholder="Busca por nombre o set/monstruo…"
+              aria-label="Buscar ${esc(label.toLowerCase())} para la vitrina"></label>
+          <div class="showcase-selected" data-showcase-selected="${slot}"></div>
+          <div class="showcase-results" data-showcase-results="${slot}"></div>
+        </div>`).join("")}
+        <div class="showcase-publish">
+          <label class="showcase-toggle">
+            <input type="checkbox" id="showcase-public">
+            <span><b>Vitrina pública</b><small>Desactivada por defecto. Solo se enseña tu tarjeta: nombre, juego, rangos y equipo. Nada de correo ni perfil completo.</small></span>
+          </label>
+          <div class="showcase-id-row" id="showcase-id-row" hidden>
+            <span>Tu ID de cazador: <b id="showcase-public-id"></b></span>
+            <button type="button" class="pf-btn" id="showcase-copy-id">Copiar ID</button>
+          </div>
+          <div class="showcase-publish-actions">
+            <button type="button" class="pf-btn pf-btn-primary" id="showcase-save" hidden>Actualizar vitrina pública</button>
+            <button type="button" class="pf-btn" id="showcase-load-server" hidden>Cargar mi vitrina guardada</button>
+          </div>
+          <p class="showcase-msg" id="showcase-msg" role="status"></p>
+          ${auth.enabled
+            ? auth.user
+              ? "<p class=\"showcase-note\">Publicar y buscar requieren tu sesión iniciada. Tu amigo también necesita iniciar sesión y publicar su vitrina para que puedas ver la suya.</p>"
+              : "<p class=\"showcase-note\">Puedes montar tu vitrina en local. Para publicarla y buscar a tu amigo, inicia sesión con Google en la sección Cuenta.</p>"
+            : "<p class=\"showcase-note\">El inicio de sesión no está activado en este servidor: la vitrina se queda en local y no se puede publicar ni buscar.</p>"}
+        </div>
+      </div>
+      <div id="showcase-preview" aria-live="polite">${loader()}</div>
+    </div>
+  </section>`;
+}
+
+async function initShowcase(prof, auth) {
+  const root = document.querySelector(".showcase-section");
+  if (!root) return;
+  let state = sanitizeShowcase(store.get(SHOWCASE_KEY, null));
+  let serverShowcase = null;
+  const msg = document.getElementById("showcase-msg");
+  const preview = document.getElementById("showcase-preview");
+  const toggle = document.getElementById("showcase-public");
+  const saveBtn = document.getElementById("showcase-save");
+  const loadBtn = document.getElementById("showcase-load-server");
+  const idRow = document.getElementById("showcase-id-row");
+  const idText = document.getElementById("showcase-public-id");
+  const typeSelect = document.getElementById("showcase-weapon-type");
+  let previewSeq = 0;
+
+  const persist = () => store.set(SHOWCASE_KEY, state);
+  const payload = (isPublic) => ({
+    display_name: prof.card.name || prof.label || "Cazador",
+    game: state.game, weapon_id: state.weapon_id, pieces: state.pieces,
+    ranks: prof.card.ranks?.[state.game] || {}, is_public: isPublic,
+  });
+  const syncControls = () => {
+    root.querySelectorAll("[data-showcase-game]").forEach((btn) =>
+      btn.classList.toggle("active", btn.dataset.showcaseGame === state.game));
+    typeSelect.value = state.weapon_type;
+    toggle.checked = state.is_public;
+    toggle.disabled = !(auth.enabled && auth.user)
+      || (!state.is_public && !showcaseComplete(state));
+    saveBtn.hidden = !(auth.enabled && auth.user && state.is_public);
+    saveBtn.disabled = !showcaseComplete(state);
+    idRow.hidden = !state.public_id;
+    idText.textContent = state.public_id || "";
+    for (const [slot] of SHOWCASE_SLOTS) {
+      const selectedId = slot === "weapon" ? state.weapon_id : state.pieces[slot];
+      const box = root.querySelector(`[data-showcase-selected="${slot}"]`);
+      box.innerHTML = selectedId
+        ? `<span>Seleccionado</span><button type="button" data-showcase-clear="${slot}">Quitar</button>`
+        : "<span class=\"dim\">Sin elegir</span>";
+    }
+  };
+  const refreshPreview = async () => {
+    const seq = ++previewSeq;
+    try {
+      const card = await showcaseFetch("/api/showcase/preview", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload(false)),
+      });
+      if (seq !== previewSeq) return;
+      card.public_id = state.public_id;
+      preview.innerHTML = showcaseCardHtml(card);
+      for (const [slot] of SHOWCASE_SLOTS) {
+        const item = slot === "weapon" ? card.weapon : card.armor?.[slot];
+        const box = root.querySelector(`[data-showcase-selected="${slot}"]`);
+        if (item) {
+          box.innerHTML = `<span><b>${nm(item)}</b></span>
+            <button type="button" data-showcase-clear="${slot}">Quitar</button>`;
+        }
+      }
+    } catch (err) {
+      if (seq === previewSeq) msg.textContent = err.message;
+    }
+    syncControls();
+  };
+  const applyServer = (saved, loadSelection) => {
+    if (!saved) return;
+    serverShowcase = saved;
+    state.public_id = saved.public_id;
+    state.is_public = saved.is_public;
+    if (loadSelection) {
+      state = sanitizeShowcase({ ...saved,
+        weapon_type: saved.card?.weapon?.weapon_type || state.weapon_type });
+    }
+    loadBtn.hidden = !serverShowcase;
+    persist(); syncControls();
+  };
+
+  root.querySelectorAll("[data-showcase-game]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      if (state.game === btn.dataset.showcaseGame) return;
+      state.game = btn.dataset.showcaseGame;
+      state.weapon_id = null;
+      state.pieces = emptyShowcase().pieces;
+      root.querySelectorAll("[data-showcase-q]").forEach((i) => { i.value = ""; });
+      root.querySelectorAll("[data-showcase-results]").forEach((r) => { r.innerHTML = ""; });
+      persist(); syncControls(); refreshPreview();
+      msg.textContent = "Juego cambiado: elige el equipo de este juego.";
+    }));
+  typeSelect.addEventListener("change", () => {
+    state.weapon_type = typeSelect.value;
+    state.weapon_id = null;
+    persist(); syncControls(); refreshPreview();
+  });
+  root.addEventListener("click", (e) => {
+    const clear = e.target.closest("[data-showcase-clear]");
+    if (clear) {
+      const slot = clear.dataset.showcaseClear;
+      if (slot === "weapon") state.weapon_id = null; else state.pieces[slot] = null;
+      persist(); syncControls(); refreshPreview();
+      return;
+    }
+    const pick = e.target.closest("[data-showcase-pick]");
+    if (!pick) return;
+    const slot = pick.dataset.showcasePick;
+    const itemId = parseInt(pick.dataset.showcaseId, 10);
+    if (slot === "weapon") state.weapon_id = itemId; else state.pieces[slot] = itemId;
+    root.querySelector(`[data-showcase-results="${slot}"]`).innerHTML = "";
+    root.querySelector(`[data-showcase-q="${slot}"]`).value = "";
+    persist(); syncControls(); refreshPreview();
+  });
+
+  const timers = {};
+  root.querySelectorAll("[data-showcase-q]").forEach((input) => {
+    const slot = input.dataset.showcaseQ;
+    const results = root.querySelector(`[data-showcase-results="${slot}"]`);
+    const search = async () => {
+      const params = new URLSearchParams({
+        game: state.game, slot, q: input.value.trim(), limit: "12",
+      });
+      if (slot === "weapon") params.set("weapon_type", state.weapon_type);
+      results.innerHTML = loader();
+      try {
+        const items = await showcaseFetch(`/api/showcase/catalog?${params}`);
+        results.innerHTML = items.length ? items.map((item) => `
+          <button type="button" class="showcase-result"
+              data-showcase-pick="${slot}" data-showcase-id="${esc(item.id)}">
+            ${iconFrame({ image: item.image, rarity: item.rarity,
+                          type: item.weapon_type, kind: slot })}
+            <span><b>${nm(item)}</b>
+              <small>${slot === "weapon"
+                ? `${esc(item.weapon_type_name || "")} · Ataque ${esc(item.attack_display)}`
+                : `${esc(item.set_name_es || item.set_name || "")} · DEF ${esc(item.defense_max)}`}
+                · Rareza ${esc(item.rarity)}</small>
+              ${item.skills?.length ? `<small>${item.skills.map((s) => `${esc(s.name_es || s.name)} ${esc(s.level)}`).join(" · ")}</small>` : ""}
+            </span></button>`).join("")
+          : "<p class=\"showcase-note\">Sin resultados con ese nombre.</p>";
+      } catch (err) {
+        results.innerHTML = `<p class="showcase-note warn">${esc(err.message)}</p>`;
+      }
+    };
+    input.addEventListener("focus", () => { if (!results.innerHTML) search(); });
+    input.addEventListener("input", () => {
+      clearTimeout(timers[slot]);
+      timers[slot] = setTimeout(search, 250);
+    });
+  });
+
+  const publish = async () => {
+    if (!showcaseComplete(state)) {
+      msg.textContent = "Elige arma y las cinco piezas antes de publicar.";
+      toggle.checked = false;
+      return;
+    }
+    toggle.disabled = true; saveBtn.disabled = true;
+    try {
+      const saved = await showcaseFetch("/api/showcase/me", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload(true)),
+      });
+      applyServer(saved, false);
+      msg.textContent = `Vitrina pública. Pásale a tu amigo tu ID: ${saved.public_id}`;
+      refreshPreview();
+    } catch (err) {
+      msg.textContent = err.message;
+      toggle.checked = state.is_public;
+    } finally { syncControls(); }
+  };
+  toggle.addEventListener("change", async () => {
+    if (toggle.checked) return publish();
+    toggle.disabled = true;
+    try {
+      const saved = await showcaseFetch("/api/showcase/me/unpublish",
+        { method: "POST" });
+      state.public_id = saved.public_id;
+      state.is_public = false;
+      persist();
+      msg.textContent = "Vitrina despublicada: ya no sale en la búsqueda.";
+      refreshPreview();
+    } catch (err) {
+      msg.textContent = err.message;
+      toggle.checked = state.is_public;
+    } finally { syncControls(); }
+  });
+  saveBtn.addEventListener("click", publish);
+  loadBtn.addEventListener("click", () => {
+    if (!serverShowcase) return;
+    applyServer(serverShowcase, true);
+    msg.textContent = "Vitrina guardada cargada en el editor.";
+    refreshPreview();
+  });
+  document.getElementById("showcase-copy-id")?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(state.public_id || "");
+      msg.textContent = "ID copiado.";
+    } catch {
+      msg.textContent = `Tu ID es ${state.public_id}: cópialo a mano.`;
+    }
+  });
+
+  syncControls();
+  await refreshPreview();
+  if (auth.enabled && auth.user) {
+    try {
+      const data = await showcaseFetch("/api/showcase/me");
+      if (data.showcase) {
+        const localEmpty = !state.weapon_id
+          && Object.values(state.pieces).every((v) => v == null);
+        applyServer(data.showcase, localEmpty);
+        if (localEmpty) await refreshPreview();
+      }
+    } catch (err) {
+      msg.textContent = err.message;
+    }
+  }
+}
+
+async function viewShowcase(publicId) {
+  setNav("vitrina");
+  setGameTheme(null);
+  let auth = { enabled: false, user: null };
+  try { auth = await (await fetch("/api/auth/status")).json(); } catch { /* sin cuentas */ }
+  const gate = !auth.enabled
+    ? "<p>El inicio de sesión con Google no está activado en este servidor, así que no se pueden buscar vitrinas. La tuya puedes montarla en local desde «Mi perfil».</p>"
+    : !auth.user
+      ? `<p>Buscar cazadores requiere iniciar sesión: así la vitrina es para ver a tu amigo, no un directorio abierto.</p>
+         <p><a class="pf-btn pf-btn-primary" href="/auth/google/login">Iniciar sesión con Google</a></p>`
+      : "";
+  $app.innerHTML = `<div class="page fade-in">
+    ${crumbs([["Misiones", "#/"], ["Vitrina", "#/vitrina"],
+              ...(publicId ? [[publicId]] : [])])}
+    <section class="guild-hero"><div class="eyebrow">Vitrina de cazadores</div>
+      <h1>Busca a tu amigo</h1>
+      <p>Por su ID de cazador (exacto) o por su nombre. Solo salen vitrinas
+      que su dueño ha marcado públicas; el nombre no es único, el ID manda.</p></section>
+    ${gate ? `<section class="showcase-gate tex-leather frame-bronze">${gate}</section>` : `
+    <form class="showcase-search tex-leather frame-bronze" id="showcase-search-form">
+      <label>Nombre o ID de cazador
+        <input class="search" id="showcase-search-q" type="search" maxlength="60"
+          autocomplete="off" placeholder="P. ej. AB3DEF7H o el nombre de tu amigo"
+          value="${esc(publicId || "")}"></label>
+      <button class="pf-btn pf-btn-primary" type="submit">Buscar</button>
+      <span class="showcase-msg" id="showcase-search-msg" role="status"></span>
+    </form>
+    <div id="showcase-search-results"></div>
+    <div id="showcase-detail"></div>`}
+  </div>`;
+  if (gate) return;
+
+  const msg = document.getElementById("showcase-search-msg");
+  const results = document.getElementById("showcase-search-results");
+  const detail = document.getElementById("showcase-detail");
+  const loadDetail = async (id) => {
+    detail.innerHTML = loader();
+    try {
+      const card = await showcaseFetch(
+        `/api/showcase/public/${encodeURIComponent(id)}`);
+      setGameTheme(card.game);
+      detail.innerHTML = showcaseCardHtml(card);
+      detail.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) {
+      detail.innerHTML = `<div class="empty-state tex-parchment"><h3>Sin vitrina</h3><p>${esc(err.message)}</p></div>`;
+    }
+  };
+  document.getElementById("showcase-search-form")
+    .addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const q = document.getElementById("showcase-search-q").value.trim();
+      if (q.length < 3) {
+        msg.textContent = "Escribe al menos 3 letras o el ID completo de 8 caracteres.";
+        results.innerHTML = "";
+        return;
+      }
+      msg.textContent = "";
+      results.innerHTML = loader();
+      try {
+        const data = await showcaseFetch(
+          `/api/showcase/search?q=${encodeURIComponent(q)}`);
+        results.innerHTML = data.results.length
+          ? `<div class="showcase-results-list">${data.results.map((r) => `
+            <a class="showcase-result-card tex-leather frame-bronze"
+               href="#/vitrina/${esc(r.public_id)}">
+              ${r.weapon ? iconFrame({ image: r.weapon.image,
+                rarity: r.weapon.rarity, type: r.weapon.weapon_type, size: "lg" }) : ""}
+              <span><b>${esc(r.display_name)}</b>
+                <small>${esc(r.game_name)} · ID ${esc(r.public_id)}</small>
+                <small>${r.weapon ? nm(r.weapon) : "Sin arma"}${r.ranks?.mr ? ` · RM ${esc(r.ranks.mr)}` : ""}${r.ranks?.hr ? ` · RC ${esc(r.ranks.hr)}` : ""}</small>
+              </span></a>`).join("")}</div>`
+          : "<div class=\"empty-state tex-parchment\"><h3>Nadie con ese nombre o ID</h3><p>Comprueba el ID o pide a tu amigo que publique su vitrina desde «Mi perfil».</p></div>";
+      } catch (err) {
+        results.innerHTML = "";
+        msg.textContent = err.message;
+      }
+    });
+  if (publicId) loadDetail(publicId);
+}
+
+
 // ------------------------------------------------------------------ perfil de cazador
 async function viewProfile() {
   setNav("perfil");
@@ -1908,6 +2507,8 @@ async function viewProfile() {
       </form>
     </div>
 
+    ${showcaseSectionHtml(auth)}
+
     <section class="pf-account tex-leather frame-bronze" aria-label="Cuenta">
       <div class="pf-account-text"><div class="eyebrow">Cuenta</div>
       ${auth.enabled
@@ -1994,6 +2595,7 @@ async function viewProfile() {
     await sync("/auth/logout", { method: "POST" }, "Sesión cerrada.");
     route(true);
   });
+  await initShowcase(prof, auth);
 }
 
 function notFound() {
@@ -2019,6 +2621,7 @@ async function route(keepScroll = false) {
       case "inventario": return await viewInventory(parts[1]);
       case "talismanes": return await viewTalismans(parts[1]);
       case "perfil": return await viewProfile();
+      case "vitrina": return await viewShowcase(parts[1]);
       default: return notFound();
     }
   } catch (err) {
